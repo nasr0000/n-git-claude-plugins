@@ -14,6 +14,7 @@ import type {
   GitReview,
   GitSetup,
   GitTagDraft,
+  GitExplain,
   GitView,
   SideDiff,
   SideRow,
@@ -73,10 +74,19 @@ const NO_TAG: GitTagDraft = { hash: '', name: '' }
 const query = atom({ plugin: 'git-panel', key: 'query' } as const, '', { shape: 'query-1' })
 const tagDraft = atom({ plugin: 'git-panel', key: 'tagDraft' } as const, NO_TAG, { shape: 'tagDraft-1' })
 const setup = atom({ plugin: 'git-panel', key: 'setup' } as const, NO_SETUP, { shape: 'setup-1' })
+const NO_EXPLAIN: GitExplain = { key: '', notes: [], working: [], error: '' }
+const explain = atom({ plugin: 'git-panel', key: 'explain' } as const, NO_EXPLAIN, { shape: 'explain-2' })
+const showAllFiles = atom({ plugin: 'git-panel', key: 'showAllFiles' } as const, false, { shape: 'showAll-1' })
 
 // Never sent: files that usually hold keys or passwords.
 const SECRET_FILE =
   /(^|\/)\.env(\.|$)|serviceAccountKey|firebase-adminsdk|\.(pem|p12|pfx|key|keystore|jks)$/i
+
+// A template of the settings, meant to be shared: sent, unless it holds a real-looking key.
+const ENV_TEMPLATE = /(^|\/)\.env\.(example|sample|template|dist)$/i
+// Shapes of real keys: Google/Firebase, OpenAI/Anthropic, GitHub, Slack, AWS, a private key.
+const REAL_KEY =
+  /AIza[0-9A-Za-z_-]{30,}|\bsk-[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{30,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----/
 
 const DEFAULT_GITIGNORE = [
   '# Зависимости и сборки',
@@ -89,6 +99,7 @@ const DEFAULT_GITIGNORE = [
   '# Ключи и пароли — никогда не отправлять',
   '.env',
   '.env.*',
+  '!.env.example',
   '*.pem',
   '*.key',
   'serviceAccountKey*.json',
@@ -117,6 +128,24 @@ const MAX_DIFF_LINES = 400
 
 let repoRoot = ''
 let sessionFolder = ''
+
+/**
+ * The session's folder as it is now. The desktop app may start a session in a spare
+ * folder and then move it to the project's own, so the folder read at session start
+ * can be gone: git started there fails with ENOENT.
+ */
+async function syncFolder($: Engine) {
+  try {
+    const now = await $.session.cwd()
+    if (typeof now === 'string' && now !== '' && now !== sessionFolder) {
+      sessionFolder = now
+      repoRoot = ''
+    }
+  } catch {
+    // Keep what session.start gave.
+  }
+  return sessionFolder
+}
 
 type Say = (text: string, isError?: boolean) => Promise<unknown>
 
@@ -319,8 +348,47 @@ async function workingDiff($: Engine, f: GitFile, hasCommits: boolean) {
   return git($, ['diff', '--no-color', '-U3', 'HEAD', '--', f.path])
 }
 
+const RELOAD = '/reload-plugins'
+
+/**
+ * Restarting the plugin. The app refuses `/reload-plugins` run by a plugin, so the
+ * button puts it in the prompt box and the person presses Enter. A draft the person
+ * is typing is kept: then the command is only named.
+ */
+async function reloadPlugin($: Engine) {
+  const say = (text: string, isError = false) => update($, note, () => ({ text, isError }))
+  const box = await $.prompt.read()
+  if (box.text.trim() !== '' && box.text.trim() !== RELOAD) {
+    await say(`В поле ввода уже есть текст. Отправьте или сотрите его, затем нажмите «Перезапустить» ещё раз или введите ${RELOAD}.`, true)
+    return
+  }
+  const { isFilled } = await $.prompt.fill({ text: RELOAD, mode: 'replace' })
+  await say(isFilled ? `Нажмите Enter в поле ввода — ${RELOAD} перезапустит плагин.` : `Введите ${RELOAD} в чат — плагин перезапустится.`, !isFilled)
+}
+
+/**
+ * The changed files, the one changed last on top (by the file's time on disk).
+ * A deleted file has no time and goes last; the order git gave breaks ties.
+ */
+async function newestFirst($: Engine, files: GitFile[]): Promise<GitFile[]> {
+  if (files.length < 2 || files.length > 500 || !repoRoot) return files
+  const times = await Promise.all(
+    files.map(f =>
+      $.fs
+        .stat(`${repoRoot}/${f.path}`)
+        .then(s => s.mtimeMs)
+        .catch(() => 0),
+    ),
+  )
+  return files
+    .map((f, i) => ({ f, t: times[i] ?? 0, i }))
+    .sort((a, b) => b.t - a.t || a.i - b.i)
+    .map(x => x.f)
+}
+
 async function refresh($: Engine, { fetch = false } = {}) {
   try {
+    await syncFolder($)
     const top = await $.process.run(['git', 'rev-parse', '--show-toplevel'], {
       ...(sessionFolder ? { cwd: sessionFolder } : {}),
     })
@@ -337,7 +405,8 @@ async function refresh($: Engine, { fetch = false } = {}) {
     if (fetch && remote.url) await git($, ['fetch', '--quiet', 'origin'], { timeoutMs: 60_000 })
 
     const status = await git($, ['status', '--porcelain=v1', '-b', '-uall'])
-    const { branch, ahead, behind, hasUpstream, files } = parseStatus(status.stdout)
+    const { branch, ahead, behind, hasUpstream, files: listed } = parseStatus(status.stdout)
+    const files = await newestFirst($, listed)
 
     const unpushed = new Set<string>()
     if (hasUpstream) {
@@ -421,8 +490,251 @@ function escapeHtml(s: string) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 }
 
+// ---------- explanations of the changes, written by a model on request ----------
+
+/** Each run of changed rows, as the model reads it: `- old` and `+ new` lines. */
+function changeBlocks(d: SideDiff): string[] {
+  const blocks: string[] = []
+  let cur: string[] = []
+  for (const r of d.rows) {
+    if (r.kind === 'change') {
+      if (r.leftNo > 0) cur.push(`- ${r.left}`)
+      if (r.rightNo > 0) cur.push(`+ ${r.right}`)
+    } else if (cur.length > 0) {
+      blocks.push(cur.join('\n'))
+      cur = []
+    }
+  }
+  if (cur.length > 0) blocks.push(cur.join('\n'))
+  return blocks
+}
+
+/** For each row, the block whose last changed row it is (-1 for none): where a note goes. */
+function blockEnds(d: SideDiff): number[] {
+  let n = -1
+  return d.rows.map((r, i) => {
+    if (r.kind !== 'change') return -1
+    const next = d.rows[i + 1]
+    if (next && next.kind === 'change') return -1
+    n += 1
+    return n
+  })
+}
+
+/** Names one diff: explanations are kept per file, version and content. */
+function explainKey(d: SideDiff) {
+  let h = 5381
+  for (const b of changeBlocks(d)) for (let i = 0; i < b.length; i++) h = ((h * 33) ^ b.charCodeAt(i)) >>> 0
+  return `${d.source}:${d.hash}:${d.path}:${h.toString(36)}`
+}
+
+// Notes already written this session, per diff and block, so asking again costs nothing.
+const explained = new Map<string, string>()
+
+// Most characters of one block's code sent to the model, so a huge block stays cheap.
+const MAX_EXPLAIN_CHARS = 6_000
+
+function explainPrompt(path: string, block: string) {
+  const text = block.length > MAX_EXPLAIN_CHARS ? `${block.slice(0, MAX_EXPLAIN_CHARS)}\n…(обрезано)` : block
+  return (
+    `Файл: ${path}\n\n` +
+    'Ниже изменённый блок кода: строки с «-» удалены, с «+» добавлены.\n' +
+    'Напиши по-русски 1–2 коротких простых предложения: что изменилось и зачем это нужно, ' +
+    'понятно человеку, который только учится программировать. Только сам ответ: без вступления, без markdown и без кода.\n\n' +
+    text
+  )
+}
+
+/** Explains one changed block of the diff open now; the note lands under that block. */
+async function explainBlock($: Engine, key: string, n: number) {
+  const d = await read($, sideDiff)
+  if (!d.source || explainKey(d) !== key) return
+  const block = changeBlocks(d)[n]
+  if (block === undefined) return
+  const fresh = (x: GitExplain): GitExplain => (x.key === key ? x : { ...NO_EXPLAIN, key })
+  const known = explained.get(`${key}#${n}`)
+  if (known) {
+    await update($, explain, x => {
+      const e = fresh(x)
+      const notes = [...e.notes]
+      notes[n] = known
+      return { ...e, notes }
+    })
+    await rewriteWindow($, d)
+    return
+  }
+  const now = fresh(await read($, explain))
+  if (now.working.includes(n)) return
+  await update($, explain, x => {
+    const e = fresh(x)
+    return { ...e, working: [...e.working.filter(i => i !== n), n], error: '' }
+  })
+  await rewriteWindow($, d)
+  let note = ''
+  let error = ''
+  try {
+    const r = await $.model.complete({ model: 'haiku', prompt: explainPrompt(d.path, block), maxTokens: 400, timeoutMs: 60_000 })
+    note = r.isAnswered ? r.text.trim() : ''
+    if (!note) error = 'Модель не ответила — попробуйте ещё раз.'
+  } catch (err) {
+    error = `Не удалось спросить модель: ${firstLine(String(err))}`
+  }
+  if (note) explained.set(`${key}#${n}`, note)
+  await update($, explain, x => {
+    const e = fresh(x)
+    const notes = [...e.notes]
+    if (note) notes[n] = note
+    return { ...e, notes, working: e.working.filter(i => i !== n), error }
+  })
+  // The window shows this diff only if the person still looks at it.
+  const still = await read($, sideDiff)
+  if (explainKey(still) === key) await rewriteWindow($, still)
+}
+
+// ---------- the bridge: a press in the «Было / Стало» window reaches the plugin ----------
+
+// The window is a page Edge opens from a file, so it cannot call the plugin itself.
+// A small PowerShell listener on localhost takes its presses and prints them; the
+// plugin reads that output. A random token in the page keeps any other page out.
+const BRIDGE_PS1 = `
+$ErrorActionPreference = 'Stop'
+$token = $args[0]
+$listener = $null
+$port = 0
+for ($i = 0; $i -lt 25; $i++) {
+  $p = Get-Random -Minimum 49200 -Maximum 64900
+  try {
+    $l = New-Object System.Net.HttpListener
+    $l.Prefixes.Add("http://localhost:$p/")
+    $l.Start()
+    $listener = $l; $port = $p; break
+  } catch {}
+}
+if (-not $listener) { [Console]::Out.WriteLine('FAIL'); [Console]::Out.Flush(); exit 1 }
+[Console]::Out.WriteLine("READY $port"); [Console]::Out.Flush()
+while ($listener.IsListening) {
+  $c = $listener.GetContext()
+  $q = $c.Request.QueryString
+  $r = $c.Response
+  $r.Headers.Add('Access-Control-Allow-Origin', '*')
+  if ($c.Request.Url.AbsolutePath -eq '/explain' -and $q['t'] -eq $token -and $q['b'] -match '^[0-9]+$') {
+    [Console]::Out.WriteLine("EXPLAIN $($q['b']) $($q['k'])"); [Console]::Out.Flush()
+    $r.StatusCode = 204
+  } else { $r.StatusCode = 403 }
+  $r.Close()
+}
+`
+
+type Bridge = { port: number; token: string }
+let bridge: Promise<Bridge | null> | null = null
+let bridgeFailures = 0
+
+function randomToken() {
+  let s = ''
+  for (let i = 0; i < 32; i++) s += 'abcdefghijklmnopqrstuvwxyz0123456789'[Math.floor(Math.random() * 36)]
+  return s
+}
+
+/** Starts the listener once per load of the plugin; null where it cannot run. */
+function ensureBridge($: Engine): Promise<Bridge | null> {
+  if (bridge) return bridge
+  // A listener that keeps failing is not started again and again: the window then
+  // simply has no button, and the side pane still explains.
+  if (bridgeFailures >= 3) return Promise.resolve(null)
+  bridge = (async () => {
+    try {
+      const env = await $.process.hookEnv()
+      const folder = env.CLAUDE_PLUGIN_DATA
+      if (!folder) return null
+      const script = `${folder.replace(/\\/g, '/')}/explain-bridge.ps1`
+      await $.fs.write(script, BRIDGE_PS1)
+      const token = randomToken()
+      const child = $.process.spawn({
+        argv: ['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, token],
+      })
+      return await new Promise<Bridge | null>(resolve => {
+        let ready = false
+        let rest = ''
+        void (async () => {
+          try {
+            for await (const { stream, text } of child) {
+              if (stream !== 'stdout') continue
+              rest += text
+              let i: number
+              while ((i = rest.indexOf('\n')) >= 0) {
+                const line = rest.slice(0, i).trim()
+                rest = rest.slice(i + 1)
+                const up = /^READY (\d+)$/.exec(line)
+                if (up && !ready) {
+                  ready = true
+                  resolve({ port: Number(up[1]), token })
+                  continue
+                }
+                if (line === 'FAIL' && !ready) {
+                  ready = true
+                  resolve(null)
+                  continue
+                }
+                const ask = /^EXPLAIN (\d+) (.*)$/.exec(line)
+                if (ask) void explainBlock($, ask[2] ?? '', Number(ask[1]))
+              }
+            }
+          } catch {
+            // The listener could not start or stopped: the window then offers no button.
+          }
+          if (!ready) {
+            bridgeFailures += 1
+            resolve(null)
+          }
+          bridge = null
+        })()
+      })
+    } catch {
+      bridgeFailures += 1
+      bridge = null
+      return null
+    }
+  })()
+  return bridge
+}
+
+/** The window's page written again (it reloads itself while a note is being written). */
+async function rewriteWindow($: Engine, d: SideDiff) {
+  try {
+    const env = await $.process.hookEnv()
+    const folder = env.CLAUDE_PLUGIN_DATA
+    if (!folder || !/^[A-Za-z]:/.test(repoRoot || sessionFolder)) return
+    const v = await read($, view)
+    const file = `${folder.replace(/\\/g, '/')}/diff-view.html`
+    const b = await ensureBridge($)
+    await $.fs.write(file, diffHtml(d, v.remote.slug || folderName(v.folder), await read($, explain), b))
+  } catch {
+    // The pane beside the chat shows the notes too.
+  }
+}
+
 /** The "Было / Стало" page shown in its own window: two columns, dark, like an editor's diff. */
-function diffHtml(d: SideDiff, repoLabel: string) {
+function diffHtml(d: SideDiff, repoLabel: string, ex: GitExplain = NO_EXPLAIN, b: Bridge | null = null) {
+  const key = explainKey(d)
+  const mine = ex.key === key
+  const notes = mine ? ex.notes : []
+  const working = mine ? ex.working : []
+  const ends = blockEnds(d)
+  const banner = mine && ex.error ? `<div class="explain-state err">${escapeHtml(ex.error)}</div>` : ''
+  // Under each changed block: its note, «writing…», or the button that asks for one.
+  // It hangs right under the block, under «Стало», on the block's own tint, so it reads
+  // as part of that block; a gap below it parts it from the code that follows.
+  const tail = (inner: string, cls = '') =>
+    `<tr class="tail"><td colspan="2" class="tail-was"></td><td colspan="2" class="tail-now ${cls}">${inner}</td></tr>`
+  const explainRow = (n: number) => {
+    const text = notes[n]
+    if (text) return tail(`<div class="note-box">💬 ${escapeHtml(text)}</div>`)
+    if (working.includes(n)) return tail('<div class="note-box wait">💬 Пишу пояснение этого блока…</div>')
+    if (!b) return ''
+    return tail(
+      `<button class="ask" data-b="${n}" title="Короткое пояснение этого блока простыми словами. Тратит лимит Claude.">💬 Объяснить этот блок ↑</button>`,
+    )
+  }
   const [label, bg, fg] = fileKind(d.path)
   const { name, dir } = splitPath(d.path)
   const cell = (no: number, text: string, cls: string) =>
@@ -430,15 +742,17 @@ function diffHtml(d: SideDiff, repoLabel: string) {
       cls === 'empty' ? '' : escapeHtml(text) || '&nbsp;'
     }</td>`
   const body = d.rows
-    .map(r => {
+    .map((r, i) => {
       if (r.kind === 'hunk') return `<tr class="hunk"><td colspan="4">строка ${r.rightNo || r.leftNo}</td></tr>`
       if (r.kind === 'note') return `<tr class="note"><td colspan="4">${escapeHtml(r.left)}</td></tr>`
       if (r.kind === 'same') return `<tr>${cell(r.leftNo, r.left, 'same')}${cell(r.rightNo, r.right, 'same')}</tr>`
-      return `<tr>${cell(r.leftNo, r.left, r.leftNo > 0 ? 'del' : 'empty')}${cell(
+      const row = `<tr>${cell(r.leftNo, r.left, r.leftNo > 0 ? 'del' : 'empty')}${cell(
         r.rightNo,
         r.right,
         r.rightNo > 0 ? 'add' : 'empty',
       )}</tr>`
+      const n = ends[i] ?? -1
+      return n >= 0 ? `${row}\n${explainRow(n)}` : row
     })
     .join('\n')
   const where = d.source === 'commit' ? `коммит ${escapeHtml(d.hash)}` : 'несохранённые изменения'
@@ -472,11 +786,22 @@ function diffHtml(d: SideDiff, repoLabel: string) {
   tr.hunk td { background: #1f2a3a; color: #79a7e3; font: 12px "Segoe UI", sans-serif; padding: 4px 12px; }
   tr.note td { color: #8b93a1; font-style: italic; padding: 10px 14px; }
   .hint { color: #5d6470; font-size: 12px; padding: 10px 18px 16px; }
+  tr.tail td { border-bottom: 14px solid #16181d; }
+  td.tail-was { background: rgba(248, 81, 73, .05); }
+  td.tail-now { background: rgba(63, 185, 80, .09); padding: 6px 10px 8px 62px; }
+  .note-box { color: #d5deec; font: 13px/1.5 "Segoe UI", system-ui, sans-serif; background: #1d2330; border-left: 3px solid #6f8fd8; border-radius: 0 6px 6px 0; padding: 7px 12px; }
+  .note-box.wait { color: #9fb6e6; font-style: italic; }
+  button.ask { font: 12px "Segoe UI", system-ui, sans-serif; color: #9fb6e6; background: #1d2330; border: 1px solid #34405a; border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+  button.ask:hover { background: #26304a; color: #d6e2ff; }
+  button.ask:disabled { opacity: .7; cursor: default; }
+  .explain-state { color: #9fb6e6; font-size: 13px; margin: 0 0 8px; }
+  .explain-state.err { color: #f0a07a; }
 </style></head>
 <body>
 <header>
   <div class="title"><span class="chip">${escapeHtml(label)}</span><span class="name">${escapeHtml(name)}</span><span class="dir">${escapeHtml(dir)}</span></div>
   <div class="meta">${escapeHtml(repoLabel)} · ${where} · <span class="plus">+${d.added}</span> <span class="minus">−${d.removed}</span></div>
+  ${banner}
   <div class="cols"><div class="was">Было</div><div class="now">Стало</div></div>
 </header>
 <table><colgroup><col style="width:52px"><col><col style="width:52px"><col></colgroup>
@@ -484,6 +809,26 @@ ${body}
 </table>
 <div class="hint">Esc — закрыть окно</div>
 <script>addEventListener('keydown', e => { if (e.key === 'Escape') window.close() })</script>
+<script>
+  // The plugin writes this file again as a note is written: read it again until then,
+  // keeping the place on the page.
+  const y = Number(sessionStorage.getItem('y') || 0); if (y) scrollTo(0, y)
+  const again = () => setTimeout(() => { sessionStorage.setItem('y', String(scrollY)); location.reload() }, 1500)
+  const asked = Number(sessionStorage.getItem('asked') || 0)
+  if (${working.length > 0}) again()
+  else if (asked && Date.now() - asked < 8000) again()
+  else { sessionStorage.removeItem('asked'); sessionStorage.removeItem('y') }
+  ${
+    b
+      ? `const ask = 'http://localhost:${b.port}/explain?t=${b.token}&k=' + encodeURIComponent(${JSON.stringify(key).replace(/</g, '\\u003c')})
+  for (const btn of document.querySelectorAll('button.ask')) btn.addEventListener('click', () => {
+    btn.disabled = true; btn.textContent = '💬 Пишу пояснение…'
+    fetch(ask + '&b=' + btn.dataset.b, { mode: 'no-cors' }).catch(() => {})
+    sessionStorage.setItem('asked', String(Date.now())); again()
+  })`
+      : ''
+  }
+</script>
 </body></html>`
 }
 
@@ -500,7 +845,9 @@ async function showInWindow($: Engine, d: SideDiff) {
     if (!folder) return false
     const v = await read($, view)
     const file = `${folder.replace(/\\/g, '/')}/diff-view.html`
-    await $.fs.write(file, diffHtml(d, v.remote.slug || folderName(v.folder)))
+    // The listener starts with the first window: it answers ready or failed at once.
+    const b = await ensureBridge($)
+    await $.fs.write(file, diffHtml(d, v.remote.slug || folderName(v.folder), await read($, explain), b))
     const url = `file:///${encodeURI(file).replace(/#/g, '%23')}`
     const started = await $.process.run(
       [
@@ -524,6 +871,10 @@ async function showInWindow($: Engine, d: SideDiff) {
 /** Shows a computed diff: its own window when it can, else the pane beside the chat. */
 async function present($: Engine, d: SideDiff, title: string) {
   await update($, sideDiff, () => d)
+  // Notes written earlier for this very change come back without asking the model again.
+  const key = explainKey(d)
+  const notes = changeBlocks(d).map((_, n) => explained.get(`${key}#${n}`) ?? '')
+  await update($, explain, (x): GitExplain => (x.key === key ? x : { ...NO_EXPLAIN, key, notes }))
   if (await showInWindow($, d)) return
   void $.ui.open({ id: DIFF_PANE, title, focus: true, closeOnEscape: true, columns: 160 })
 }
@@ -596,7 +947,14 @@ async function stageAll($: Engine, say: Say): Promise<string[] | null> {
   }
   const names = await git($, ['diff', '--cached', '--name-only'])
   const staged = names.stdout.split('\n').map((s: string) => s.trim()).filter(Boolean)
-  const secrets = staged.filter((p: string) => SECRET_FILE.test(p))
+  const secrets: string[] = []
+  for (const p of staged) {
+    if (ENV_TEMPLATE.test(p)) {
+      const body = await git($, ['show', `:${p}`])
+      if (body.exitCode === 0 && !REAL_KEY.test(body.stdout)) continue
+      secrets.push(p)
+    } else if (SECRET_FILE.test(p)) secrets.push(p)
+  }
   if (secrets.length > 0) {
     await git($, ['reset', '-q'])
     await say(
@@ -904,7 +1262,7 @@ function createTag($: Engine) {
 
 function createRepo($: Engine) {
   return runTask($, async (say, step) => {
-    const folder = sessionFolder
+    const folder = await syncFolder($)
     if (!folder || isTooBroad(folder)) {
       await say('Эта папка слишком общая для репозитория (диск или домашняя папка). Откройте папку проекта.', true)
       return
@@ -996,7 +1354,7 @@ function connect($: Engine, url: string) {
       await say('Вставьте ссылку вида https://github.com/имя/репозиторий', true)
       return
     }
-    const folder = sessionFolder
+    const folder = await syncFolder($)
     if (!folder || isTooBroad(folder)) {
       await say('Эта папка слишком общая для репозитория (диск или домашняя папка). Откройте папку проекта.', true)
       return
@@ -1141,8 +1499,16 @@ function railRow(
   )
 }
 
-// The one-letter status at a file's right edge, as an editor's source control shows it.
-const STATUS_LETTER: Record<string, string> = { M: 'M', A: 'A', D: 'D', R: 'R', C: 'C', U: '!', '?': 'U' }
+// The status at a file's right edge, said in words rather than git's letters.
+const STATUS_LETTER: Record<string, string> = {
+  M: 'изменён',
+  A: 'новый',
+  D: 'удалён',
+  R: 'переименован',
+  C: 'скопирован',
+  U: 'конфликт',
+  '?': 'новый',
+}
 
 /**
  * One file on one line, as an editor's source control lists it: the type badge,
@@ -1161,24 +1527,29 @@ function fileLine(
   onPress: () => unknown,
   right: any,
 ) {
+  // Three columns, the same on every row: a badge of fixed width (so names line up
+  // whatever the kind: TS, JSON, HTML), the name with its folder right under it
+  // (cut, never wrapped), and the status pinned to the right edge.
   return (
-    <Box flexDirection="column">
-      <Box flexDirection="row" alignItems="center" gap="xs">
+    <Box flexDirection="row" alignItems="flex-start" gap="xs" width="100%" flexGrow={1}>
+      <Box width={4} flexShrink={0}>
         {fileChip(Text, path)}
-        <Box flexShrink={1} minWidth={0}>
-          <Button key={key} plain onPress={onPress}>
-            <Text size="footnote">{isOpen ? `${name} ●` : name}</Text>
-          </Button>
-        </Box>
-        <Box flexShrink={0}>{right}</Box>
       </Box>
-      {dir !== '' && (
-        <Box paddingLeft={5}>
+      <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+        <Button key={key} plain onPress={onPress}>
+          <Text size="footnote" wrap="truncate-end">
+            {isOpen ? `${name} ●` : name}
+          </Text>
+        </Button>
+        {dir !== '' && (
           <Text dimColor size="caption" wrap="truncate-start">
             {dir.replace(/\/$/, '')}
           </Text>
-        </Box>
-      )}
+        )}
+      </Box>
+      <Box flexShrink={0} justifyContent="flex-end">
+        {right}
+      </Box>
     </Box>
   )
 }
@@ -1252,7 +1623,12 @@ function splitPath(path: string) {
 }
 
 /** The "Было / Стало" window: the file before on the left, after on the right. */
-function renderSide(Box: any, Text: any, d: SideDiff) {
+function renderSide($: Engine, Box: any, Text: any, Button: any, d: SideDiff, ex: GitExplain = NO_EXPLAIN) {
+  const key = explainKey(d)
+  const mine = ex.key === key
+  const notes = mine ? ex.notes : []
+  const working = mine ? ex.working : []
+  const ends = blockEnds(d)
   if (!d.source) {
     return <Text dimColor>Нажмите на файл в панели Git, и здесь появится «Было / Стало».</Text>
   }
@@ -1279,7 +1655,8 @@ function renderSide(Box: any, Text: any, d: SideDiff) {
           </Text>
         </Box>
       </Box>
-      {d.rows.map(r => {
+      {mine && ex.error !== '' && <Text color="warning">{ex.error}</Text>}
+      {d.rows.map((r, i) => {
         if (r.kind === 'hunk') {
           return (
             <Text dimColor size="caption">
@@ -1295,10 +1672,29 @@ function renderSide(Box: any, Text: any, d: SideDiff) {
           )
         }
         const isSame = r.kind === 'same'
+        const n = ends[i] ?? -1
+        const text = n >= 0 ? notes[n] : ''
         return (
-          <Box flexDirection="row" gap="xs">
-            {sideCell(Box, Text, r.leftNo, r.left, isSame ? 'same' : r.leftNo > 0 ? 'del' : 'empty')}
-            {sideCell(Box, Text, r.rightNo, r.right, isSame ? 'same' : r.rightNo > 0 ? 'add' : 'empty')}
+          <Box flexDirection="column">
+            <Box flexDirection="row" gap="xs">
+              {sideCell(Box, Text, r.leftNo, r.left, isSame ? 'same' : r.leftNo > 0 ? 'del' : 'empty')}
+              {sideCell(Box, Text, r.rightNo, r.right, isSame ? 'same' : r.rightNo > 0 ? 'add' : 'empty')}
+            </Box>
+            {text ? (
+              <Box paddingX="sm" paddingY="xs" borderStyle="single" borderColor="suggestion">
+                <Text wrap="wrap">💬 {text}</Text>
+              </Box>
+            ) : n >= 0 && working.includes(n) ? (
+              <Text color="suggestion" size="caption">
+                💬 Пишу пояснение…
+              </Text>
+            ) : n >= 0 ? (
+              <Box flexDirection="row">
+                <Button key={`explain-b:${n}`} plain dimColor onPress={() => explainBlock($, key, n)}>
+                  💬 Объяснить
+                </Button>
+              </Box>
+            ) : null}
           </Box>
         )
       })}
@@ -1310,6 +1706,8 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     sessionFolder = e.cwd ?? ''
+    // A reload runs this again: a note from before it (such as «press Enter to restart») is stale.
+    await update($, note, () => NO_NOTE)
     await $.command.register({
       name: 'git',
       description: 'Открыть панель Git: изменения, отправка в гит, история',
@@ -1380,8 +1778,8 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: DIFF_PANE }, async ($, e) => {
-    const { Box, Text } = $.ui.resolve(e)
-    return renderSide(Box, Text, await read($, sideDiff))
+    const { Box, Text, Button } = $.ui.resolve(e)
+    return renderSide($, Box, Text, Button, await read($, sideDiff), await read($, explain))
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -1396,6 +1794,7 @@ export const register: Register = on => {
     const td = await read($, tagDraft)
     const cv = await read($, commitView)
     const s = await read($, setup)
+    const showAll = await read($, showAllFiles)
     const rows = e.viewport?.rows ?? 30
     const fileRoom = Math.max(3, Math.min(14, Math.floor(rows / 3)))
     // Characters a commit title line holds: the pane's width less the card's frame and the arrow.
@@ -1525,7 +1924,7 @@ export const register: Register = on => {
     const repoLabel = v.remote.slug || folderName(v.folder)
     return (
       <Box flexDirection="column" gap="sm">
-        <Box flexDirection="row" justifyContent="space-between" alignItems="center">
+        <Box flexDirection="column" gap="xs">
           <Box flexDirection="column">
             {v.remote.webUrl ? (
               <Link href={v.remote.webUrl} label={repoLabel} />
@@ -1539,9 +1938,14 @@ export const register: Register = on => {
               {v.behind > 0 ? ` · новое в GitHub: ${v.behind}` : ''}
             </Text>
           </Box>
-          <Button key="refresh" dimColor onPress={() => refresh($, { fetch: true })}>
-            Обновить
-          </Button>
+          <Box flexDirection="row" gap="xs">
+            <Button key="refresh" dimColor onPress={() => refresh($, { fetch: true })}>
+              Обновить
+            </Button>
+            <Button key="reload-plugin" dimColor onPress={() => reloadPlugin($)}>
+              Перезапустить
+            </Button>
+          </Box>
         </Box>
 
         {v.error !== '' && <Text color="error">{v.error}</Text>}
@@ -1552,12 +1956,65 @@ export const register: Register = on => {
           </Button>
         )}
 
+        {/* Sending sits above the list, so the button is in reach however many files changed. */}
+        {(rv.isOpen || v.files.length > 0 || v.ahead > 0) && (
+          <Box flexDirection="column" gap="sm">
+            {rv.isOpen ? (
+              // Step two of sending: the message to read and edit before anything is committed.
+              <Box flexDirection="column" gap="xs" borderStyle="round" borderColor="suggestion" paddingX="sm" paddingY="xs">
+                <Text weight="semibold">Проверьте описание ({rv.files} {rv.files === 1 ? 'файл' : 'файлов'})</Text>
+                <Text dimColor size="caption">
+                  Его можно поправить. Первая строка — заголовок коммита.
+                </Text>
+                <Input
+                  key="review-message"
+                  value={rv.message}
+                  rows={6}
+                  onInput={value => update($, review, r => ({ ...r, message: value }))}
+                  onSubmit={() => confirmSend($)}
+                />
+                <Box flexDirection="row" gap="sm">
+                  <Button key="review-confirm" variant="primary" onPress={() => confirmSend($)}>
+                    {working ? working : v.remote.url ? 'Подтвердить и отправить' : 'Подтвердить коммит'}
+                  </Button>
+                  <Button key="review-cancel" dimColor onPress={() => cancelSend($)}>
+                    Отмена
+                  </Button>
+                </Box>
+              </Box>
+            ) : (
+              <Box flexDirection="column" gap="sm">
+                {/* The caption sits on its own line above, so the field takes the full width. */}
+                {v.files.length > 0 && (
+                  <Box flexDirection="column" gap="xs">
+                    <Text dimColor size="caption">
+                      Описание (необязательно)
+                    </Text>
+                    <Input
+                      key="message"
+                      placeholder="Пусто — описание составится само"
+                      value={await read($, draft)}
+                      rows={2}
+                      onInput={value => update($, draft, () => value)}
+                      onSubmit={() => send($)}
+                    />
+                  </Box>
+                )}
+                <Button key="send" variant="primary" onPress={() => send($)}>
+                  {working ? working : v.remote.url ? 'Отправить в гит' : 'Сохранить коммит'}
+                </Button>
+              </Box>
+            )}
+          </Box>
+        )}
+        {noteRow}
+
         <Text weight="semibold">Изменения ({v.files.length})</Text>
         {v.files.length === 0 && <Text dimColor>Нет изменений — всё сохранено.</Text>}
         {v.files.length > 0 && (
           <Text dimColor size="caption">Нажмите на файл — откроется окно «Было / Стало».</Text>
         )}
-        {v.files.slice(0, fileRoom).map(f => {
+        {v.files.slice(0, showAll ? v.files.length : fileRoom).map(f => {
           const isOpen = sd.source === 'work' && sd.path === f.path
           const { name, dir } = splitPath(f.path)
           const isAsking = cfm.kind === 'discard' && cfm.path === f.path
@@ -1574,8 +2031,8 @@ export const register: Register = on => {
                 dir,
                 isOpen,
                 () => openWorkDiff($, f),
-                <Box flexDirection="row" alignItems="center" gap="xs">
-                  <Text color={codeColor(f.code)} size="caption" weight="bold" mono>
+                <Box flexDirection="row" alignItems="center" gap="xs" paddingRight={1}>
+                  <Text color={codeColor(f.code)} size="caption">
                     {STATUS_LETTER[f.code] ?? f.code}
                   </Text>
                   <Button key={`discard:${f.path}`} plain dimColor onPress={() => ask($, 'discard', f.path)}>
@@ -1599,55 +2056,11 @@ export const register: Register = on => {
             </Box>
           )
         })}
-        {v.files.length > fileRoom && <Text dimColor>и ещё {v.files.length - fileRoom}…</Text>}
-
-        {rv.isOpen ? (
-          // Step two of sending: the message to read and edit before anything is committed.
-          <Box flexDirection="column" gap="xs" borderStyle="round" borderColor="suggestion" paddingX="sm" paddingY="xs">
-            <Text weight="semibold">Проверьте описание ({rv.files} {rv.files === 1 ? 'файл' : 'файлов'})</Text>
-            <Text dimColor size="caption">
-              Его можно поправить. Первая строка — заголовок коммита.
-            </Text>
-            <Input
-              key="review-message"
-              value={rv.message}
-              rows={6}
-              onInput={value => update($, review, r => ({ ...r, message: value }))}
-              onSubmit={() => confirmSend($)}
-            />
-            <Box flexDirection="row" gap="sm">
-              <Button key="review-confirm" variant="primary" onPress={() => confirmSend($)}>
-                {working ? working : v.remote.url ? 'Подтвердить и отправить' : 'Подтвердить коммит'}
-              </Button>
-              <Button key="review-cancel" dimColor onPress={() => cancelSend($)}>
-                Отмена
-              </Button>
-            </Box>
-          </Box>
-        ) : (
-          <Box flexDirection="column" gap="sm">
-            {/* The caption sits on its own line above, so the field takes the full width. */}
-            {v.files.length > 0 && (
-              <Box flexDirection="column" gap="xs">
-                <Text dimColor size="caption">
-                  Описание (необязательно)
-                </Text>
-                <Input
-                  key="message"
-                  placeholder="Пусто — описание составится само"
-                  value={await read($, draft)}
-                  rows={2}
-                  onInput={value => update($, draft, () => value)}
-                  onSubmit={() => send($)}
-                />
-              </Box>
-            )}
-            <Button key="send" variant="primary" onPress={() => send($)}>
-              {working ? working : v.remote.url ? 'Отправить в гит' : 'Сохранить коммит'}
-            </Button>
-          </Box>
+        {v.files.length > fileRoom && (
+          <Button key="files-more" plain dimColor onPress={() => update($, showAllFiles, x => !x)}>
+            {showAll ? '▴ Свернуть список' : `▾ и ещё ${v.files.length - fileRoom} — показать все`}
+          </Button>
         )}
-        {noteRow}
 
         {!v.remote.url && publishBlock}
 
@@ -1889,22 +2302,46 @@ export const register: Register = on => {
                             dir,
                             isFileOpen,
                             () => openCommitDiff($, c.hash, cf.path),
-                            <Box flexDirection="row" alignItems="center" gap="xs">
+                            // Going back to this version is offered only once the file is open
+                            // (the person has seen «Было / Стало»), in place of its counts.
+                            <Box flexDirection="row" alignItems="center" gap="xs" paddingRight={1}>
+                              {isFileOpen && (
+                                <Button
+                                  key={`restore:${c.hash}:${cf.path}`}
+                                  plain
+                                  dimColor
+                                  hover={{ scope: `rh:${c.hash}:${fi}`.slice(0, 64) }}
+                                  onPress={() => ask($, 'restoreFile', cf.path, c.hash)}
+                                >
+                                  ↺
+                                </Button>
+                              )}
                               <Text size="caption">
                                 {cf.added !== '' && <Text color="diffAdded">+{cf.added} </Text>}
                                 {cf.removed !== '' && <Text color="diffRemoved">−{cf.removed}</Text>}
                               </Text>
-                              <Button
-                                key={`restore:${c.hash}:${cf.path}`}
-                                plain
-                                dimColor
-                                onPress={() => ask($, 'restoreFile', cf.path, c.hash)}
-                              >
-                                ↺
-                              </Button>
                             </Box>,
                           ),
                           isLastFile ? '└' : '├',
+                        )}
+                        {/* What «↺ Вернуть» does, shown while the pointer is on it. */}
+                        {isFileOpen && (
+                          <Box display="none" hover={{ scope: `rh:${c.hash}:${fi}`, display: 'flex' }}>
+                            {railRow(
+                              Box,
+                              Text,
+                              `rh:${c.hash}:${cf.path}`,
+                              rail,
+                              railColor,
+                              <Box paddingLeft={4} paddingRight={1}>
+                                <Text dimColor size="caption" wrap="wrap">
+                                  Вернуть этот файл к виду из этого коммита. Меняется только он; правка
+                                  появится в «Изменениях», её можно отменить.
+                                </Text>
+                              </Box>,
+                              '│',
+                            )}
+                          </Box>
                         )}
                         {cfm.kind === 'restoreFile' &&
                           cfm.hash === c.hash &&

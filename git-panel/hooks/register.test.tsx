@@ -64,6 +64,7 @@ function fakeTools(state: { hasRepo: boolean; ran: string[] }) {
 function wire(on: any, state: { hasRepo: boolean; ran: string[] }) {
   on('process.run', (_: unknown, e: any) => {
     if (e.init?.stdin) (state as any).stdins?.push(e.init.stdin)
+    ;(state as any).cwds?.push(e.init?.cwd ?? '')
     return fakeTools(state)(e.argv)
   })
   on('command.register', () => ({ value: { command: 'git' } }))
@@ -110,7 +111,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await side.unmount()
 
     // And it opens as a window of its own: a page with both columns, shown by Edge.
-    const page = (state as any).writes.at(-1)
+    const page = (state as any).writes.filter((w: any) => String(w.path).endsWith('diff-view.html')).at(-1)
     expect(String(page?.text)).toContain('Было')
     expect(String(page?.text)).toContain('old line')
     expect(String(page?.text)).toContain('new line')
@@ -140,6 +141,88 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await ui.press({ key: 'create' })
     expect(state.ran.some(c => c.startsWith('git init'))).toBe(true)
     expect(state.ran.some(c => c.startsWith('git commit'))).toBe(true)
+    await ui.unmount()
+  })
+
+  test(`💬 under a changed block in the side pane writes its note, asked once (${surface})`, async ($, on) => {
+    const state = { hasRepo: true, ran: [] as string[], writes: [] as any[] }
+    wire(on, state)
+    const asks: any[] = []
+    on('model.complete', (_: unknown, e: any) => {
+      asks.push(e)
+      return { value: { isAnswered: true, text: 'Старую строку заменили новой.', usage: {} } } as any
+    })
+    await $.session.start({ cwd: 'C:/repo', surface, isInteractive: true })
+    const ui = await $.ui.mount(pane('git-panel', surface))
+    // The file lists carry no 💬: the button sits under each block of the diff.
+    await ui.press({ key: 'file-btn:src/app/page.tsx' })
+    expect(await ui.find({ key: 'explain:src/app/page.tsx' })).toBeUndefined()
+
+    const side = await $.ui.mount(pane('git-panel-diff', surface))
+    await side.press({ key: 'explain-b:0' })
+    expect(asks).toHaveLength(1)
+    expect(asks[0].model).toBe('haiku')
+    expect(String(asks[0].prompt)).toContain('+ new line')
+    expect(await side.find({ type: 'Text', text: /Старую строку заменили новой/ })).toBeDefined()
+    expect(await side.find({ key: 'explain-b:0' })).toBeUndefined()
+
+    // Opened again: the note is there at once, with no second question.
+    await ui.press({ key: 'file-btn:src/app/page.tsx' })
+    expect(await side.find({ type: 'Text', text: /Старую строку заменили новой/ })).toBeDefined()
+    expect(asks).toHaveLength(1)
+    await side.unmount()
+    await ui.unmount()
+  })
+
+  test(`the window has 💬 under each block, and its press reaches the plugin (${surface})`, async ($, on) => {
+    const state = { hasRepo: true, ran: [] as string[], writes: [] as any[] }
+    wire(on, state)
+    on('model.complete', () => ({ value: { isAnswered: true, text: 'Пояснение блока.', usage: {} } }) as any)
+    // A stand-in for the PowerShell listener. Its first run says ready and ends; the
+    // next (the listener started again) says ready and passes on a press of block 0.
+    let pressLine = ''
+    on('process.spawn', async function* (_: unknown, e: any) {
+      if (!String(e.argv?.join(' ')).includes('explain-bridge.ps1')) return { value: { code: 1, signal: null } }
+      yield { stream: 'stdout', text: 'READY 50123\n' }
+      if (pressLine) {
+        const line = pressLine
+        pressLine = ''
+        yield { stream: 'stdout', text: `${line}\n` }
+      }
+      return { value: { code: 0, signal: null } }
+    } as any)
+    await $.session.start({ cwd: 'C:/repo', surface, isInteractive: true })
+    const ui = await $.ui.mount(pane('git-panel', surface))
+    await ui.press({ key: 'file-btn:src/app/page.tsx' })
+
+    const pages = () => (state as any).writes.filter((w: any) => String(w.path).endsWith('diff-view.html'))
+    const first = String(pages().at(-1)?.text)
+    expect(first).toContain('💬 Объяснить')
+    expect(first).toContain('http://localhost:50123/explain?t=')
+    const key = JSON.parse(/encodeURIComponent\(("(?:[^"\\]|\\.)*")\)/.exec(first)?.[1] ?? '""')
+    expect(key).toContain('src/app/page.tsx')
+
+    pressLine = `EXPLAIN 0 ${key}`
+    await ui.press({ key: 'file-btn:src/app/page.tsx' })
+    expect(String(pages().at(-1)?.text)).toContain('💬 Пояснение блока.')
+    await ui.unmount()
+  })
+
+  test(`a session moved out of a spare folder runs git in its new folder (${surface})`, async ($, on) => {
+    const cwds: string[] = []
+    const state = { hasRepo: false, ran: [] as string[], cwds }
+    wire(on, state)
+    let now = 'C:\\Users\\testi\\.claude\\spares\\spare-x'
+    on('session.cwd', () => ({ value: now }))
+    await $.session.start({ cwd: now, surface, isInteractive: true })
+    await new Promise<void>(r => setTimeout(r, 200))
+
+    now = 'C:\\DATA\\shops'
+    const ui = await $.ui.mount(pane('git-panel', surface))
+    await ui.press({ key: 'create' })
+    expect(state.ran.some(c => c.startsWith('git init'))).toBe(true)
+    expect(cwds.at(-1)).not.toContain('spare-x')
+    expect(cwds).toContain('C:\\DATA\\shops')
     await ui.unmount()
   })
 
@@ -176,6 +259,45 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect(await band.find({ type: 'Button', text: /↻/ })).toBeUndefined()
     expect(ranCommands).toHaveLength(0)
     await band.unmount()
+  })
+
+  test(`the header's restart button puts /reload-plugins in the prompt box (${surface})`, async ($, on) => {
+    const state = { hasRepo: true, ran: [] as string[], writes: [] as any[] }
+    wire(on, state)
+    const ranCommands: string[] = []
+    on('command.run', (_: unknown, e: any) => {
+      ranCommands.push(e.command)
+      return { text: '' }
+    })
+    let draft = ''
+    const fills: string[] = []
+    on('prompt.read', () => ({ value: { text: draft, cursor: draft.length } }))
+    on('prompt.fill', (_: unknown, e: any) => {
+      fills.push(e.text)
+      return { isFilled: true }
+    })
+    await $.session.start({ cwd: 'C:/repo', surface, isInteractive: true })
+
+    const ui = await $.ui.mount(pane('git-panel', surface))
+    await ui.press({ key: 'reload-plugin' })
+    expect(fills).toEqual(['/reload-plugins'])
+    expect(await ui.find({ type: 'Text', text: /Нажмите Enter/ })).toBeDefined()
+    // The plugin never runs the command itself: the app refuses that.
+    expect(ranCommands).toHaveLength(0)
+
+    // A draft the person is typing is not overwritten.
+    draft = 'черновик'
+    await ui.press({ key: 'reload-plugin' })
+    expect(fills).toHaveLength(1)
+    expect(await ui.find({ type: 'Text', text: /уже есть текст/ })).toBeDefined()
+
+    // After the restart (session.start runs again) the hint is gone.
+    draft = ''
+    await ui.press({ key: 'reload-plugin' })
+    expect(await ui.find({ type: 'Text', text: /Нажмите Enter/ })).toBeDefined()
+    await $.session.start({ cwd: 'C:/repo', surface, isInteractive: true })
+    expect(await ui.find({ type: 'Text', text: /Нажмите Enter/ })).toBeUndefined()
+    await ui.unmount()
   })
 }
 

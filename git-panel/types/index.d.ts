@@ -105,6 +105,20 @@ export type GitConfirm = {
   hash: string
 }
 
+/**
+ * Short explanations of a diff's changed blocks, each written by a model when
+ * the person asks for that block. `key` names the diff they belong to.
+ */
+export type GitExplain = {
+  key: string
+  /** By block number; '' (or missing) where none was asked for yet. */
+  notes: string[]
+  /** Blocks whose note is being written now. */
+  working: number[]
+  /** The last failure, shown once; '' when none. */
+  error: string
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'git-panel': {
@@ -119,6 +133,9 @@ declare module 'claude-code' {
       confirm: Shaped<GitConfirm>
       query: Shaped<string>
       tagDraft: Shaped<GitTagDraft>
+      /** True: «Изменения» lists every file, not only the first few. */
+      showAllFiles: Shaped<boolean>
+      explain: Shaped<GitExplain>
     }
   }
 }
