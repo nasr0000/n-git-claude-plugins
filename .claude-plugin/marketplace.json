@@ -1,0 +1,11 @@
+{
+  "name": "my-plugins",
+  "owner": { "name": "testi" },
+  "plugins": [
+    {
+      "name": "git-panel",
+      "source": "./git-panel",
+      "description": "Панель Git рядом с чатом: изменения, кнопка «Отправить в гит», история коммитов"
+    }
+  ]
+}

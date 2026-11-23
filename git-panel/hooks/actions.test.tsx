@@ -1,0 +1,160 @@
+import { expect, test } from 'claude-code/testing'
+
+// The test environment has timers; its type library does not name them.
+declare const setTimeout: (run: () => void, ms: number) => unknown
+
+const pane = (surface: 'terminal' | 'desktop') =>
+  ({
+    plugin: 'git-panel',
+    component: 'Pane',
+    requestId: 'git-panel',
+    surface,
+    props: {
+      title: 'Git',
+      isFocused: false,
+      bodyColumns: 80,
+      placement: 'dock',
+      scroll: { offset: 0, bodyRows: 80 },
+      view: {},
+    },
+  }) as const
+
+type State = { ran: string[]; stdins: string[]; clean?: boolean }
+
+const ok = (stdout: string) => ({
+  value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+})
+
+/** A fake git with one changed file (or none, when `clean`) and one commit. */
+function wire(on: any, state: State) {
+  on('process.run', (_: unknown, e: any) => {
+    if (e.init?.stdin) state.stdins.push(e.init.stdin)
+    const args = (e.argv as string[]).filter(a => a !== '-c' && a !== 'core.quotepath=false').slice(1)
+    const cmd = args.join(' ')
+    state.ran.push(`${e.argv[0]} ${cmd}`)
+    if (e.argv[0] === 'gh') return { value: { exitCode: 1, stdout: '', stderr: 'no', isStdoutTruncated: false, isStderrTruncated: false } }
+    if (cmd.startsWith('rev-parse --show-toplevel')) return ok('C:/repo\n')
+    if (cmd.startsWith('remote get-url origin')) return ok('https://github.com/nasr0000/n-todo-monorepo.git\n')
+    if (cmd.startsWith('status'))
+      return ok(state.clean ? '## master...origin/master\n' : '## master...origin/master\n M src/app/page.tsx\n')
+    if (cmd.startsWith('log')) {
+      // A search that does not match the one commit finds nothing.
+      const grep = /--grep=(\S+)/.exec(cmd)?.[1]
+      if (grep && !'feat: что-то'.toLowerCase().includes(grep.toLowerCase())) return ok('')
+      return ok(
+        '\x1eabc1234\x1f22.11 19:33\x1ffeat: что-то\x1fHEAD -> master, tag: v1.0.0, origin/master\n\n 1 file changed, 5 insertions(+), 2 deletions(-)\n',
+      )
+    }
+    if (cmd.startsWith('tag --list')) return ok('v1.0.0\n')
+    if (cmd.startsWith('show -s --format=%B abc1234')) return ok('feat: что-то\n')
+    if (cmd.startsWith('show --no-color --numstat')) return ok('5\t2\tsrc/lib/a.ts\n')
+    if (cmd.startsWith('diff --cached --name-only')) return ok(state.clean ? '' : 'src/app/page.tsx\n')
+    return ok('')
+  })
+  on('command.register', () => ({ value: { command: 'git' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
+}
+
+async function start($: any, on: any, surface: 'terminal' | 'desktop', state: State) {
+  wire(on, state)
+  await $.session.start({ cwd: 'C:/repo', surface, isInteractive: true })
+  await new Promise<void>(r => setTimeout(r, 200)) // the panel reads git after the session starts
+  return $.ui.mount(pane(surface))
+}
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`sending shows the message to check and edit first (${surface})`, async ($, on) => {
+    const state: State = { ran: [], stdins: [] }
+    const ui = await start($, on, surface, state)
+
+    await ui.input({ key: 'message', text: 'fix: моё описание', kind: 'change' })
+    await ui.press({ key: 'send' })
+    // Nothing is committed yet: the message waits to be checked.
+    expect(state.ran.some(c => c.startsWith('git commit'))).toBe(false)
+    expect(await ui.find({ type: 'Text', text: /Проверьте описание/ })).toBeDefined()
+
+    await ui.input({ key: 'review-message', text: 'fix: исправленное описание', kind: 'change' })
+    await ui.press({ key: 'review-confirm' })
+    expect(state.ran.some(c => c.startsWith('git commit'))).toBe(true)
+    expect(state.stdins).toContain('fix: исправленное описание\n')
+    expect(state.ran.some(c => c.startsWith('git push'))).toBe(true)
+    await ui.unmount()
+  })
+
+  test(`cancelling the check commits nothing (${surface})`, async ($, on) => {
+    const state: State = { ran: [], stdins: [] }
+    const ui = await start($, on, surface, state)
+    await ui.input({ key: 'message', text: 'chore: x', kind: 'change' })
+    await ui.press({ key: 'send' })
+    await ui.press({ key: 'review-cancel' })
+    expect(state.ran.some(c => c.startsWith('git commit'))).toBe(false)
+    expect(state.ran).toContain('git reset -q')
+    await ui.unmount()
+  })
+
+  test(`a file goes back as it was only after a second press (${surface})`, async ($, on) => {
+    const state: State = { ran: [], stdins: [] }
+    const ui = await start($, on, surface, state)
+    await ui.press({ key: 'discard:src/app/page.tsx' })
+    expect(state.ran.some(c => c.startsWith('git restore'))).toBe(false)
+    await ui.press({ key: 'discard:src/app/page.tsx:yes' })
+    expect(state.ran).toContain('git restore --source=HEAD --staged --worktree -- src/app/page.tsx')
+    await ui.unmount()
+  })
+
+  test(`a file and the whole project go back to a commit (${surface})`, async ($, on) => {
+    const state: State = { ran: [], stdins: [], clean: true }
+    const ui = await start($, on, surface, state)
+    await ui.press({ key: 'commit-btn:abc1234' })
+
+    await ui.press({ key: 'restore:abc1234:src/lib/a.ts' })
+    await ui.press({ key: 'restore:abc1234:src/lib/a.ts:yes' })
+    expect(state.ran).toContain('git restore --source=abc1234 --staged --worktree -- src/lib/a.ts')
+
+    await ui.press({ key: 'rollback:abc1234' })
+    await ui.press({ key: 'rollback:abc1234:yes' })
+    expect(state.ran).toContain('git restore --source=abc1234 --staged --worktree -- .')
+    // A rollback only changes files: nothing is committed or pushed by it.
+    expect(state.ran.some(c => c.startsWith('git commit') || c.startsWith('git push'))).toBe(false)
+    await ui.unmount()
+  })
+
+  test(`history search finds commits by their message (${surface})`, async ($, on) => {
+    const state: State = { ran: [], stdins: [] }
+    const ui = await start($, on, surface, state)
+    await ui.input({ key: 'history-search', text: 'нет-такого', kind: 'change' })
+    expect(await ui.find({ type: 'Text', text: /Ничего не нашлось/ })).toBeDefined()
+    expect(state.ran.some(c => c.includes('--grep=нет-такого') && c.includes('-i'))).toBe(true)
+    await ui.input({ key: 'history-search', text: 'что', kind: 'change' })
+    expect(await ui.find({ type: 'Text', text: /Найдено: 1/ })).toBeDefined()
+    await ui.press({ key: 'history-search-clear' })
+    expect(await ui.find({ type: 'Text', text: /Найдено/ })).toBeUndefined()
+    await ui.unmount()
+  })
+
+  test(`a commit shows its version, and a new one is set and sent (${surface})`, async ($, on) => {
+    const state: State = { ran: [], stdins: [] }
+    const ui = await start($, on, surface, state)
+    expect(await ui.find({ type: 'Text', text: /v1\.0\.0/ })).toBeDefined()
+
+    await ui.press({ key: 'commit-btn:abc1234' })
+    await ui.press({ key: 'tag:abc1234' })
+    // The next version is suggested from the newest one.
+    await ui.press({ key: 'tag:abc1234:yes' })
+    expect(state.ran).toContain('git tag -a v1.0.1 -m v1.0.1 abc1234')
+    expect(state.ran).toContain('git push origin refs/tags/v1.0.1')
+    await ui.unmount()
+  })
+
+  test(`a rollback is refused while there are unsent changes (${surface})`, async ($, on) => {
+    const state: State = { ran: [], stdins: [] }
+    const ui = await start($, on, surface, state)
+    await ui.press({ key: 'commit-btn:abc1234' })
+    await ui.press({ key: 'rollback:abc1234' })
+    await ui.press({ key: 'rollback:abc1234:yes' })
+    expect(state.ran.some(c => c.startsWith('git restore --source=abc1234'))).toBe(false)
+    expect(await ui.find({ type: 'Text', text: /Сначала отправьте или верните/ })).toBeDefined()
+    await ui.unmount()
+  })
+}

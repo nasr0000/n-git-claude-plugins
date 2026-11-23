@@ -1,0 +1,20 @@
+# Зависимости и сборки
+node_modules/
+dist/
+build/
+out/
+.next/
+
+# Ключи и пароли — никогда не отправлять
+.env
+.env.*
+*.pem
+*.key
+serviceAccountKey*.json
+*firebase-adminsdk*.json
+
+# Служебное
+.claude/
+.DS_Store
+Thumbs.db
+*.log
