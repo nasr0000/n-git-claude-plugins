@@ -430,6 +430,66 @@ async function pushTimes($: Engine): Promise<Map<string, string>> {
   return times
 }
 
+/**
+ * Puts a commit's number on the clipboard: the surface's own copy, else Windows'
+ * `clip` (a desktop surface may have no clipboard path of its own).
+ */
+async function copyHash($: Engine, hash: string, surface?: string) {
+  let isCopied = false
+  try {
+    const r = await $.ui.copy({ text: hash, ...(surface ? { surface } : {}) } as any)
+    isCopied = r.isCopied
+  } catch {
+    // Falls back below.
+  }
+  if (!isCopied && /^[A-Za-z]:/.test(repoRoot || sessionFolder)) {
+    const r = await $.process.run(['clip'], { stdin: hash }).catch(() => null)
+    isCopied = r?.exitCode === 0
+  }
+  $.ui.toast(isCopied ? `Скопировано: ${hash}` : `Не удалось скопировать. Номер коммита: ${hash}`)
+}
+
+/** The last 15 commits, or — while searching — up to 50 whose message matches `q`. */
+async function loadHistory($: Engine, hasUpstream: boolean, q: string): Promise<GitCommit[]> {
+  const unpushed = new Set<string>()
+  if (hasUpstream) {
+    const pending = await git($, ['rev-list', '--abbrev-commit', '@{u}..HEAD'])
+    if (pending.exitCode === 0) {
+      for (const h of pending.stdout.split('\n')) if (h.trim()) unpushed.add(h.trim())
+    }
+  }
+  const log = await git($, [
+    'log',
+    ...(q ? ['-50', '-i', '--fixed-strings', `--grep=${q}`] : ['-15']),
+    '--shortstat',
+    '--format=%x1e%h%x1f%ad%x1f%s%x1f%D',
+    '--date=format:%d.%m %H:%M',
+  ])
+  const logged = log.exitCode === 0 ? parseLog(log.stdout, unpushed, hasUpstream) : []
+  const times = hasUpstream ? await pushTimes($) : new Map<string, string>()
+  return logged.map(c => {
+    if (!c.isPushed) return c
+    for (const [full, at] of times) if (full.startsWith(c.hash)) return { ...c, pushedAt: at }
+    return c
+  })
+}
+
+// Each keystroke in the history search: only the last one, a moment after typing
+// stops, reads git — and only the history, not the whole repository.
+let searchSeq = 0
+const SEARCH_PAUSE_MS = 300
+
+async function searchHistory($: Engine, { now = false } = {}) {
+  const mine = ++searchSeq
+  if (!now) await $.clock.sleep(SEARCH_PAUSE_MS)
+  if (mine !== searchSeq || !repoRoot) return
+  const q = (await read($, query)).trim()
+  const commits = await loadHistory($, (await read($, view)).hasUpstream, q)
+  // A newer keystroke has its own answer coming: this one is stale.
+  if (mine !== searchSeq || q !== (await read($, query)).trim()) return
+  await update($, view, v => ({ ...v, commits }))
+}
+
 async function refresh($: Engine, { fetch = false } = {}) {
   try {
     await syncFolder($)
@@ -452,30 +512,8 @@ async function refresh($: Engine, { fetch = false } = {}) {
     const { branch, ahead, behind, hasUpstream, files: listed } = parseStatus(status.stdout)
     const files = await newestFirst($, listed)
 
-    const unpushed = new Set<string>()
-    if (hasUpstream) {
-      const pending = await git($, ['rev-list', '--abbrev-commit', '@{u}..HEAD'])
-      if (pending.exitCode === 0) {
-        for (const h of pending.stdout.split('\n')) if (h.trim()) unpushed.add(h.trim())
-      }
-    }
-
-    // The last 15 commits, or — while searching — up to 50 whose message matches.
     const q = (await read($, query)).trim()
-    const log = await git($, [
-      'log',
-      ...(q ? ['-50', '-i', '--fixed-strings', `--grep=${q}`] : ['-15']),
-      '--shortstat',
-      '--format=%x1e%h%x1f%ad%x1f%s%x1f%D',
-      '--date=format:%d.%m %H:%M',
-    ])
-    const logged = log.exitCode === 0 ? parseLog(log.stdout, unpushed, hasUpstream) : []
-    const times = hasUpstream ? await pushTimes($) : new Map<string, string>()
-    const commits = logged.map(c => {
-      if (!c.isPushed) return c
-      for (const [full, at] of times) if (full.startsWith(c.hash)) return { ...c, pushedAt: at }
-      return c
-    })
+    const commits = await loadHistory($, hasUpstream, q)
 
     // What GitHub holds now, as git last saw it: the newest commit there.
     let lastPushed = NO_PUSHED
@@ -485,7 +523,9 @@ async function refresh($: Engine, { fetch = false } = {}) {
       if (hash) lastPushed = { hash, date, subject: subject.join('\x1f') }
     }
 
-    await update($, view, () => ({
+    // A search typed while this ran has its own answer: never put this older one over it.
+    const qNow = (await read($, query)).trim()
+    await update($, view, v => ({
       lastPushed,
       hasRepo: true,
       folder: repoRoot,
@@ -495,7 +535,7 @@ async function refresh($: Engine, { fetch = false } = {}) {
       hasUpstream,
       remote,
       files,
-      commits,
+      commits: q === qNow ? commits : v.commits,
       error: '',
     }))
 
@@ -1629,7 +1669,7 @@ function confirmRow(
       <Text size="caption" wrap="wrap">
         {question}
       </Text>
-      <Box flexDirection="row" gap="sm">
+      <Box flexDirection="row" flexWrap="wrap" gap="sm">
         <Button key={`${key}:yes`} variant="primary" onPress={onYes}>
           {yes}
         </Button>
@@ -1948,7 +1988,7 @@ export const register: Register = on => {
                 onInput={value => update($, setup, x => ({ ...x, url: value }))}
                 onSubmit={value => connect($, value)}
               />
-              <Box flexDirection="row" gap="sm">
+              <Box flexDirection="row" flexWrap="wrap" gap="sm">
                 <Button key="connect" variant="primary" onPress={async () => connect($, (await read($, setup)).url)}>
                   Подключить
                 </Button>
@@ -2032,7 +2072,8 @@ export const register: Register = on => {
                   onInput={value => update($, review, r => ({ ...r, message: value }))}
                   onSubmit={() => confirmSend($)}
                 />
-                <Box flexDirection="row" gap="sm">
+                {/* In a narrow panel «Отмена» goes to the next line instead of being cut off. */}
+                <Box flexDirection="row" flexWrap="wrap" gap="sm">
                   <Button key="review-confirm" variant="primary" onPress={() => confirmSend($)}>
                     {working ? working : v.remote.url ? 'Подтвердить и отправить' : 'Подтвердить коммит'}
                   </Button>
@@ -2145,9 +2186,10 @@ export const register: Register = on => {
               value={q}
               onInput={async value => {
                 await update($, query, () => value)
-                await refresh($)
+                // Not awaited: typing never waits on git.
+                void searchHistory($)
               }}
-              onSubmit={() => refresh($)}
+              onSubmit={() => searchHistory($, { now: true })}
             />
           </Box>
         </Box>
@@ -2162,7 +2204,7 @@ export const register: Register = on => {
               dimColor
               onPress={async () => {
                 await update($, query, () => '')
-                await refresh($)
+                await searchHistory($, { now: true })
               }}
             >
               Сбросить поиск
@@ -2231,9 +2273,9 @@ export const register: Register = on => {
                   {c.tags.map(tag => (
                     <Text color="suggestion" weight="bold">{`🏷 ${tag} · `}</Text>
                   ))}
-                  <Text color={dot}>
-                    {c.isPushed ? (c.pushedAt ? `в GitHub ${c.pushedAt}` : 'в GitHub') : 'не отправлен'}
-                  </Text>
+                  <Text color={dot}>{c.isPushed ? 'в GitHub' : 'не отправлен'}</Text>
+                  {/* The time muted, as the repository line below: the coloured words say the state. */}
+                  {c.isPushed && c.pushedAt !== '' && <Text dimColor>{` ${c.pushedAt}`}</Text>}
                 </Text>,
               )}
               {/* The repository, hash and date on a line of their own, so none is cut off. */}
@@ -2298,6 +2340,22 @@ export const register: Register = on => {
                     </Button>,
                     '│',
                   )}
+                  {railRow(
+                    Box,
+                    Text,
+                    `cp:${c.hash}`,
+                    rail,
+                    railColor,
+                    <Button
+                      key={`copy:${c.hash}`}
+                      plain
+                      dimColor
+                      onPress={press => copyHash($, c.hash, (press as { surface?: string })?.surface)}
+                    >
+                      {`⧉ Скопировать номер ${c.hash}`}
+                    </Button>,
+                    '│',
+                  )}
                   {td.hash === c.hash &&
                     railRow(
                       Box,
@@ -2316,7 +2374,7 @@ export const register: Register = on => {
                           onInput={value => update($, tagDraft, d => ({ ...d, name: value }))}
                           onSubmit={() => createTag($)}
                         />
-                        <Box flexDirection="row" gap="sm">
+                        <Box flexDirection="row" flexWrap="wrap" gap="sm">
                           <Button key={`tag:${c.hash}:yes`} variant="primary" onPress={() => createTag($)}>
                             Поставить
                           </Button>

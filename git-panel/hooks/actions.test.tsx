@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 // The test environment has timers; its type library does not name them.
 declare const setTimeout: (run: () => void, ms: number) => unknown
@@ -135,12 +135,27 @@ for (const surface of ['terminal', 'desktop'] as const) {
   })
 
   test(`history search finds commits by their message (${surface})`, async ($, on) => {
+    const clock = mock.clock(on)
     const state: State = { ran: [], stdins: [] }
     const ui = await start($, on, surface, state)
-    await ui.input({ key: 'history-search', text: 'нет-такого', kind: 'change' })
+    await clock.advance(1000)
+    // Typed fast, letter by letter: git is asked once, for the whole word, after a pause.
+    const before = state.ran.length
+    for (const text of ['н', 'не', 'нет', 'нет-такого']) {
+      await ui.input({ key: 'history-search', text, kind: 'change' })
+      await clock.advance(50)
+    }
+    expect(state.ran.slice(before).some(c => c.includes('--grep='))).toBe(false)
+    await clock.advance(300)
+    const greps = state.ran.slice(before).filter(c => c.includes('--grep='))
+    expect(greps).toHaveLength(1)
+    expect(greps[0]).toContain('--grep=нет-такого')
+    expect(greps[0]).toContain('-i')
+    // Only the history is read again, not the status of every file.
+    expect(state.ran.slice(before).some(c => c.startsWith('git status'))).toBe(false)
     expect(await ui.find({ type: 'Text', text: /Ничего не нашлось/ })).toBeDefined()
-    expect(state.ran.some(c => c.includes('--grep=нет-такого') && c.includes('-i'))).toBe(true)
     await ui.input({ key: 'history-search', text: 'что', kind: 'change' })
+    await clock.advance(300)
     expect(await ui.find({ type: 'Text', text: /Найдено: 1/ })).toBeDefined()
     await ui.press({ key: 'history-search-clear' })
     expect(await ui.find({ type: 'Text', text: /Найдено/ })).toBeUndefined()
@@ -190,6 +205,19 @@ for (const surface of ['terminal', 'desktop'] as const) {
       .map((k: string) => k.slice('file-btn:'.length))
     // Newest first; a deleted file, with no time, last.
     expect(order).toEqual(['b/newest.ts', 'd/middle.ts', 'a/old.ts', 'c/gone.ts'])
+    await ui.unmount()
+  })
+
+  test(`an opened commit offers to copy its number (${surface})`, async ($, on) => {
+    const state: State = { ran: [], stdins: [] }
+    const ui = await start($, on, surface, state)
+    // Closed, the commit's line is plain text; the copy is among its actions once open.
+    expect(await ui.find({ key: 'copy:abc1234' })).toBeUndefined()
+    await ui.press({ key: 'commit-btn:abc1234' })
+    await ui.press({ key: 'copy:abc1234' })
+    // The surface here has no clipboard of its own: Windows' clip takes the number.
+    expect(state.ran).toContain('clip ')
+    expect(state.stdins).toContain('abc1234')
     await ui.unmount()
   })
 
