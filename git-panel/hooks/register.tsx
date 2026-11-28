@@ -31,7 +31,9 @@ const TITLE = 'Git'
 const DIFF_PANE = 'git-panel-diff'
 
 const NO_REMOTE: GitRemote = { slug: '', url: '', webUrl: '' }
+const NO_PUSHED = { hash: '', date: '', subject: '' }
 const EMPTY_VIEW: GitView = {
+  lastPushed: NO_PUSHED,
   hasRepo: true,
   folder: '',
   branch: '',
@@ -56,7 +58,7 @@ const NO_SETUP: GitSetup = {
   url: '',
 }
 
-const view = atom({ plugin: 'git-panel', key: 'view' } as const, EMPTY_VIEW, { shape: 'view-3' })
+const view = atom({ plugin: 'git-panel', key: 'view' } as const, EMPTY_VIEW, { shape: 'view-5' })
 const busy = atom({ plugin: 'git-panel', key: 'busy' } as const, '', { shape: 'busy-1' })
 const note = atom({ plugin: 'git-panel', key: 'note' } as const, NO_NOTE, { shape: 'note-1' })
 const sideDiff = atom({ plugin: 'git-panel', key: 'sideDiff' } as const, NO_SIDE, {
@@ -236,6 +238,7 @@ function parseLog(out: string, unpushed: Set<string>, hasUpstream: boolean): Git
         subject,
         tags,
         isPushed: hasUpstream && !unpushed.has(hash),
+        pushedAt: '',
         files: Number(/(\d+) files? changed/.exec(stat)?.[1] ?? 0),
         added: Number(/(\d+) insertions?\(\+\)/.exec(stat)?.[1] ?? 0),
         removed: Number(/(\d+) deletions?\(-\)/.exec(stat)?.[1] ?? 0),
@@ -386,6 +389,47 @@ async function newestFirst($: Engine, files: GitFile[]): Promise<GitFile[]> {
     .map(x => x.f)
 }
 
+/**
+ * When each commit reached GitHub, as this computer saw it: every update of the
+ * upstream branch (a push, or a fetch that brought it) is in its reflog with a
+ * time, and the commits between two updates arrived with the later one. Git keeps
+ * no push time itself; a commit older than the reflog has none ('' then).
+ */
+let pushTimesCache: { head: string; times: Map<string, string> } = { head: '', times: new Map() }
+
+async function pushTimes($: Engine): Promise<Map<string, string>> {
+  const name = await git($, ['rev-parse', '--symbolic-full-name', '@{u}'])
+  const ref = name.exitCode === 0 ? name.stdout.trim() : ''
+  if (!ref) return new Map()
+  const rl = await git($, ['reflog', 'show', '-n', '20', '--date=format:%d.%m %H:%M', '--format=%H%x1f%gd', ref])
+  if (rl.exitCode !== 0) return new Map()
+  // Newest first: [hash, time].
+  const entries = rl.stdout
+    .split('\n')
+    .map(l => l.trim())
+    .filter(Boolean)
+    .map(l => {
+      const [hash = '', gd = ''] = l.split('\x1f')
+      return [hash, /@\{(.*)\}$/.exec(gd)?.[1] ?? ''] as const
+    })
+    .filter(([h, t]) => h !== '' && t !== '')
+  const head = entries.map(([h, t]) => `${h}${t}`).join(',')
+  if (head === pushTimesCache.head) return pushTimesCache.times
+  const times = new Map<string, string>()
+  // Oldest first, so a commit keeps the time it first reached GitHub.
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const [cur, at] = entries[i]!
+    const prev = entries[i + 1]?.[0]
+    // The oldest update in the reflog: only its own commit is dated, not what came before.
+    const arrived = prev
+      ? (await git($, ['rev-list', '-n', '200', `${prev}..${cur}`])).stdout.split('\n').map(s => s.trim()).filter(Boolean)
+      : [cur]
+    for (const h of arrived) if (!times.has(h)) times.set(h, at)
+  }
+  pushTimesCache = { head, times }
+  return times
+}
+
 async function refresh($: Engine, { fetch = false } = {}) {
   try {
     await syncFolder($)
@@ -425,9 +469,24 @@ async function refresh($: Engine, { fetch = false } = {}) {
       '--format=%x1e%h%x1f%ad%x1f%s%x1f%D',
       '--date=format:%d.%m %H:%M',
     ])
-    const commits = log.exitCode === 0 ? parseLog(log.stdout, unpushed, hasUpstream) : []
+    const logged = log.exitCode === 0 ? parseLog(log.stdout, unpushed, hasUpstream) : []
+    const times = hasUpstream ? await pushTimes($) : new Map<string, string>()
+    const commits = logged.map(c => {
+      if (!c.isPushed) return c
+      for (const [full, at] of times) if (full.startsWith(c.hash)) return { ...c, pushedAt: at }
+      return c
+    })
+
+    // What GitHub holds now, as git last saw it: the newest commit there.
+    let lastPushed = NO_PUSHED
+    if (hasUpstream) {
+      const up = await git($, ['log', '-1', '--format=%h%x1f%ad%x1f%s', '--date=format:%d.%m %H:%M', '@{u}'])
+      const [hash = '', date = '', ...subject] = up.exitCode === 0 ? up.stdout.trim().split('\x1f') : []
+      if (hash) lastPushed = { hash, date, subject: subject.join('\x1f') }
+    }
 
     await update($, view, () => ({
+      lastPushed,
       hasRepo: true,
       folder: repoRoot,
       branch,
@@ -1014,8 +1073,8 @@ async function push($: Engine, say: Say, subject = '') {
     await say(`Коммит сохранён, но не отправлен: ${firstLine(pushed.stderr)}. Попробуйте ещё раз.`, true)
     return
   }
-  await say(subject ? `Отправлено в GitHub: ${subject}` : 'Отправлено в GitHub.')
-  $.ui.toast('Отправлено в GitHub')
+  // No lasting note: the «Последнее в GitHub» line under the button now names this commit.
+  $.ui.toast(subject ? `Отправлено в GitHub: ${subject}` : 'Отправлено в GitHub')
 }
 
 /** The work every button does: one at a time, with what it is doing on the button. */
@@ -2008,6 +2067,18 @@ export const register: Register = on => {
           </Box>
         )}
         {noteRow}
+        {/* What GitHub holds now: stays put, so a past send never reads as fresh news. */}
+        {v.lastPushed.hash !== '' && (
+          <Box flexDirection="column">
+            <Text dimColor size="caption">
+              <Text color="success">✓</Text> Последнее в GitHub · {v.lastPushed.date}
+              {v.ahead > 0 ? ` · ещё не отправлено: ${v.ahead}` : ''}
+            </Text>
+            <Text dimColor size="caption" wrap="truncate-end">
+              {v.lastPushed.subject}
+            </Text>
+          </Box>
+        )}
 
         <Text weight="semibold">Изменения ({v.files.length})</Text>
         {v.files.length === 0 && <Text dimColor>Нет изменений — всё сохранено.</Text>}
@@ -2160,16 +2231,24 @@ export const register: Register = on => {
                   {c.tags.map(tag => (
                     <Text color="suggestion" weight="bold">{`🏷 ${tag} · `}</Text>
                   ))}
-                  <Text color={dot}>{c.isPushed ? 'в GitHub' : 'не отправлен'}</Text>
-                  <Text dimColor>
-                    {' · '}
-                    {repoLabel}
-                    {' · '}
-                    <Text mono>{c.hash}</Text>
-                    {' · '}
-                    {c.date}
-                    {'  '}
+                  <Text color={dot}>
+                    {c.isPushed ? (c.pushedAt ? `в GitHub ${c.pushedAt}` : 'в GitHub') : 'не отправлен'}
                   </Text>
+                </Text>,
+              )}
+              {/* The repository, hash and date on a line of their own, so none is cut off. */}
+              {railRow(
+                Box,
+                Text,
+                `m2:${c.hash}`,
+                rail,
+                railColor,
+                <Text size="caption" dimColor wrap="truncate-end">
+                  {repoLabel}
+                  {' · '}
+                  <Text mono>{c.hash}</Text>
+                  {/* When it was made; left out where it is the same minute it reached GitHub. */}
+                  {c.date !== c.pushedAt ? ` · создан ${c.date}` : ''}
                 </Text>,
               )}
               {isOpen && (

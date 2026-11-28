@@ -38,6 +38,10 @@ function wire(on: any, state: State) {
     if (cmd.startsWith('status') && state.status) return ok(state.status)
     if (cmd.startsWith('status'))
       return ok(state.clean ? '## master...origin/master\n' : '## master...origin/master\n M src/app/page.tsx\n')
+    if (cmd.startsWith('log -1') && cmd.endsWith('@{u}')) return ok('abc1234\x1f22.11 19:33\x1ffeat: что-то\n')
+    // The upstream branch's reflog: the one commit reached GitHub at 22.11 19:40.
+    if (cmd.startsWith('rev-parse --symbolic-full-name @{u}')) return ok('refs/remotes/origin/master\n')
+    if (cmd.startsWith('reflog show')) return ok('abc1234ffffffffffffffffffffffffffffffff\x1forigin/master@{22.11 19:40}\n')
     if (cmd.startsWith('log')) {
       // A search that does not match the one commit finds nothing.
       const grep = /--grep=(\S+)/.exec(cmd)?.[1]
@@ -81,6 +85,11 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect(state.ran.some(c => c.startsWith('git commit'))).toBe(true)
     expect(state.stdins).toContain('fix: исправленное описание\n')
     expect(state.ran.some(c => c.startsWith('git push'))).toBe(true)
+    // No bright «sent» note is left behind: the lasting line names what GitHub holds.
+    expect(await ui.find({ type: 'Text', text: /^Отправлено в GitHub/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /Последнее в GitHub · 22\.11 19:33/ })).toBeDefined()
+    // In the history, a sent commit says when it reached GitHub.
+    expect(await ui.find({ type: 'Text', text: /в GitHub 22\.11 19:40/ })).toBeDefined()
     await ui.unmount()
   })
 

@@ -5,6 +5,8 @@ export type GitCommit = {
   date: string
   subject: string
   isPushed: boolean
+  /** When this computer saw it reach GitHub ('29.11 00:21'), from the branch's reflog; '' unknown. */
+  pushedAt: string
   files: number
   added: number
   removed: number
@@ -19,6 +21,8 @@ export type GitTagDraft = { hash: string; name: string }
 export type GitRemote = { slug: string; url: string; webUrl: string }
 
 export type GitView = {
+  /** The newest commit GitHub holds, as git last fetched or pushed it; '' hash when none. */
+  lastPushed: { hash: string; date: string; subject: string }
   /** False: the folder is not a git repository yet. */
   hasRepo: boolean
   /** The session's folder (shown and used when there is no repository yet). */

@@ -48,6 +48,7 @@ function fakeTools(state: { hasRepo: boolean; ran: string[] }) {
     if (cmd.startsWith('status'))
       return ok('## master...origin/master [behind 1]\n M src/app/page.tsx\n?? .claude/launch.json\n')
     if (cmd.startsWith('rev-list')) return ok('')
+    if (cmd.startsWith('log -1') && cmd.endsWith('@{u}')) return ok('abc1234\x1f22.11 19:33\x1fпрошлая отправка\n')
     if (cmd.startsWith('log'))
       return ok(`\x1eabc1234\x1f22.11 19:33\x1f${LONG_SUBJECT}\n\n 1 file changed, 5 insertions(+), 2 deletions(-)\n`)
     if (cmd.startsWith('diff --no-color -U3 HEAD -- src/app/page.tsx'))
