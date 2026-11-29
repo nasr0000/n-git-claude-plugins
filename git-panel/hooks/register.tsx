@@ -2273,9 +2273,9 @@ export const register: Register = on => {
                   {c.tags.map(tag => (
                     <Text color="suggestion" weight="bold">{`🏷 ${tag} · `}</Text>
                   ))}
-                  <Text color={dot}>{c.isPushed ? 'в GitHub' : 'не отправлен'}</Text>
-                  {/* The time muted, as the repository line below: the coloured words say the state. */}
-                  {c.isPushed && c.pushedAt !== '' && <Text dimColor>{` ${c.pushedAt}`}</Text>}
+                  <Text color={dot}>
+                    {c.isPushed ? (c.pushedAt ? `в GitHub ${c.pushedAt}` : 'в GitHub') : 'не отправлен'}
+                  </Text>
                 </Text>,
               )}
               {/* The repository, hash and date on a line of their own, so none is cut off. */}
