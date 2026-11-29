@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface as Engine, Register } from 'claude-code'
+import type { EngineInterface as Engine, Register, ResolveInput } from 'claude-code'
 
 import type {
   CommitFile,
@@ -1801,6 +1801,693 @@ function renderSide($: Engine, Box: any, Text: any, Button: any, d: SideDiff, ex
   )
 }
 
+/**
+ * Text the app draws may hold no control character but a newline: one tab in a
+ * commit message or a carriage return from git's output and the whole pane is
+ * refused, leaving it blank. Tabs become spaces; the rest are dropped.
+ */
+function clean<T>(x: T): T {
+  if (typeof x === 'string') return x.replace(/\t/g, '  ').replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, '') as T
+  if (Array.isArray(x)) return x.map(clean) as T
+  if (x && typeof x === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(x)) out[k] = clean(v)
+    return out as T
+  }
+  return x
+}
+
+/** Puts the panel's own state back to how a fresh start has it, then reads git again. */
+async function resetPane($: Engine) {
+  await update($, note, () => NO_NOTE)
+  await update($, sideDiff, () => NO_SIDE)
+  await update($, commitView, () => NO_COMMIT)
+  await update($, review, () => NO_REVIEW)
+  await update($, confirm, () => NO_CONFIRM)
+  await update($, tagDraft, () => NO_TAG)
+  await update($, setup, () => NO_SETUP)
+  await update($, explain, () => NO_EXPLAIN)
+  await update($, showAllFiles, () => false)
+  await update($, query, () => '')
+  await update($, busy, () => '')
+  await update($, view, () => EMPTY_VIEW)
+  await refresh($)
+}
+
+/** How much of the lists one drawing holds: the app refuses a pane past 100,000 characters. */
+type PaneCap = { commits: number; files: number }
+const NO_CAP: PaneCap = { commits: Infinity, files: Infinity }
+/** The app's limit is 100,000 characters; keep clear of it. */
+const PANE_BUDGET = 90_000
+
+async function drawPane(
+  $: Engine,
+  e: ResolveInput<'Pane'> & { viewport?: { rows?: number }; props?: unknown },
+  cap: PaneCap = NO_CAP,
+) {
+  const { Box, Text, Button, Input, Select, Link } = $.ui.resolve(e)
+  const v = clean(await read($, view))
+  const working = clean(await read($, busy))
+  const n = clean(await read($, note))
+  const sd = clean(await read($, sideDiff))
+  const rv = clean(await read($, review))
+  const cfm = clean(await read($, confirm))
+  const q = clean(await read($, query))
+  const td = clean(await read($, tagDraft))
+  const cv = clean(await read($, commitView))
+  const s = clean(await read($, setup))
+  const showAll = clean(await read($, showAllFiles))
+  const rows = e.viewport?.rows ?? 30
+  const fileRoom = Math.max(3, Math.min(14, Math.floor(rows / 3)))
+  // Characters a commit title line holds: the pane's width less the card's frame and the arrow.
+  const titleWidth = Math.max(18, ((e.props as any)?.bodyColumns ?? 40) - 6)
+
+  const noteRow = n.text !== '' && (
+    <Text color={n.isError ? 'error' : 'success'} wrap="wrap">
+      {n.text}
+    </Text>
+  )
+  const busyRow = working !== '' && <Text color="warning">{working}</Text>
+
+  const publishBlock = (
+    <Box flexDirection="column" gap="xs" borderStyle="round" borderDimColor paddingX="sm" paddingY="xs">
+      <Text weight="semibold">Опубликовать на GitHub</Text>
+      {!s.ghChecked && <Text dimColor>Проверяю, подключён ли GitHub…</Text>}
+      {s.ghChecked && !s.ghUser && (
+        <Text color="warning" wrap="wrap">
+          GitHub CLI не подключён на этом компьютере. Попросите Claude: «помоги войти в GitHub».
+        </Text>
+      )}
+      {s.ghUser !== '' && (
+        <Box flexDirection="column" gap="xs">
+          <Text dimColor size="caption">Аккаунт: {s.ghUser}</Text>
+          <Input
+            key="repo-name"
+            label="Название репозитория"
+            value={s.repoName}
+            placeholder="my-project"
+            onInput={value => update($, setup, x => ({ ...x, repoName: value }))}
+            onSubmit={() => publish($)}
+          />
+          <Select
+            key="visibility"
+            label="Кто видит"
+            value={s.isPrivate ? 'private' : 'public'}
+            options={[
+              { value: 'private', label: 'Приватный — только вы (рекомендую)' },
+              { value: 'public', label: 'Публичный — виден всем' },
+            ]}
+            onSelect={value => update($, setup, x => ({ ...x, isPrivate: value !== 'public' }))}
+          />
+          <Button key="publish" variant="primary" onPress={() => publish($)}>
+            Опубликовать
+          </Button>
+        </Box>
+      )}
+    </Box>
+  )
+
+  // ----- no repository yet -----
+  if (!v.hasRepo) {
+    const broad = isTooBroad(v.folder)
+    return (
+      <Box flexDirection="column" gap="sm">
+        <Text weight="semibold">Эта папка ещё не в git</Text>
+        <Text dimColor wrap="wrap">
+          {v.folder}
+        </Text>
+        {broad ? (
+          <Text color="warning" wrap="wrap">
+            Это диск или домашняя папка — репозиторий здесь создавать не стоит. Откройте сессию в папке проекта.
+          </Text>
+        ) : s.mode === 'connect' ? (
+          <Box flexDirection="column" gap="sm">
+            <Text weight="semibold">Подключить существующий репозиторий</Text>
+            <Text dimColor size="caption" wrap="wrap">
+              История скачается из GitHub. Файлы этой папки не удаляются: то, что отличается, появится в «Изменениях».
+            </Text>
+            {s.repos.length > 0 && (
+              <Select
+                key="pick-repo"
+                label="Ваши репозитории"
+                options={s.repos.map(r => ({
+                  value: r.url,
+                  label: `${r.slug}${r.isPrivate ? ' 🔒' : ''}`,
+                }))}
+                value={s.url || undefined}
+                onSelect={value => update($, setup, x => ({ ...x, url: value }))}
+              />
+            )}
+            {s.ghChecked && !s.ghUser && (
+              <Text dimColor size="caption" wrap="wrap">
+                GitHub CLI не подключён — список ваших репозиториев недоступен, но можно вставить ссылку.
+              </Text>
+            )}
+            <Input
+              key="repo-url"
+              label="Ссылка на репозиторий"
+              value={s.url}
+              placeholder="https://github.com/имя/репозиторий"
+              onInput={value => update($, setup, x => ({ ...x, url: value }))}
+              onSubmit={value => connect($, value)}
+            />
+            <Box flexDirection="row" flexWrap="wrap" gap="sm">
+              <Button key="connect" variant="primary" onPress={async () => connect($, (await read($, setup)).url)}>
+                Подключить
+              </Button>
+              <Button key="connect-cancel" dimColor onPress={() => update($, setup, x => ({ ...x, mode: '' as const }))}>
+                Назад
+              </Button>
+            </Box>
+          </Box>
+        ) : (
+          <Box flexDirection="column" gap="sm">
+            <Button key="create" variant="primary" onPress={() => createRepo($)}>
+              Создать репозиторий
+            </Button>
+            <Text dimColor size="caption" wrap="wrap">
+              Новый git в этой папке, .gitignore (без node_modules, ключей и .env) и первый коммит.
+            </Text>
+            <Button key="open-connect" onPress={() => openConnect($)}>
+              Подключить существующий
+            </Button>
+            <Text dimColor size="caption" wrap="wrap">
+              Если проект уже есть на GitHub — выберите его из списка или вставьте ссылку.
+            </Text>
+          </Box>
+        )}
+        {busyRow}
+        {noteRow}
+      </Box>
+    )
+  }
+
+  // ----- a repository -----
+  const repoLabel = v.remote.slug || folderName(v.folder)
+  return (
+    <Box flexDirection="column" gap="sm">
+      <Box flexDirection="column" gap="xs">
+        <Box flexDirection="column">
+          {v.remote.webUrl ? (
+            <Link href={v.remote.webUrl} label={repoLabel} />
+          ) : (
+            <Text weight="semibold">{repoLabel}</Text>
+          )}
+          <Text dimColor size="caption">
+            ветка {v.branch || '—'}
+            {!v.remote.url ? ' · нет на GitHub' : ''}
+            {v.ahead > 0 ? ` · не отправлено: ${v.ahead}` : ''}
+            {v.behind > 0 ? ` · новое в GitHub: ${v.behind}` : ''}
+          </Text>
+        </Box>
+        <Box flexDirection="row" gap="xs">
+          <Button key="refresh" dimColor onPress={() => refresh($, { fetch: true })}>
+            Обновить
+          </Button>
+          <Button key="reload-plugin" dimColor onPress={() => reloadPlugin($)}>
+            Перезапустить
+          </Button>
+        </Box>
+      </Box>
+
+      {v.error !== '' && <Text color="error">{v.error}</Text>}
+
+      {v.behind > 0 && (
+        <Button key="pull" onPress={() => pull($)}>
+          {`Получить из GitHub (${v.behind})`}
+        </Button>
+      )}
+
+      {/* Sending sits above the list, so the button is in reach however many files changed. */}
+      {(rv.isOpen || v.files.length > 0 || v.ahead > 0) && (
+        <Box flexDirection="column" gap="sm">
+          {rv.isOpen ? (
+            // Step two of sending: the message to read and edit before anything is committed.
+            <Box flexDirection="column" gap="xs" borderStyle="round" borderColor="suggestion" paddingX="sm" paddingY="xs">
+              <Text weight="semibold">Проверьте описание ({rv.files} {rv.files === 1 ? 'файл' : 'файлов'})</Text>
+              <Text dimColor size="caption">
+                Его можно поправить. Первая строка — заголовок коммита.
+              </Text>
+              <Input
+                key="review-message"
+                value={rv.message}
+                rows={6}
+                onInput={value => update($, review, r => ({ ...r, message: value }))}
+                onSubmit={() => confirmSend($)}
+              />
+              {/* In a narrow panel «Отмена» goes to the next line instead of being cut off. */}
+              <Box flexDirection="row" flexWrap="wrap" gap="sm">
+                <Button key="review-confirm" variant="primary" onPress={() => confirmSend($)}>
+                  {working ? working : v.remote.url ? 'Подтвердить и отправить' : 'Подтвердить коммит'}
+                </Button>
+                <Button key="review-cancel" dimColor onPress={() => cancelSend($)}>
+                  Отмена
+                </Button>
+              </Box>
+            </Box>
+          ) : (
+            <Box flexDirection="column" gap="sm">
+              {/* The caption sits on its own line above, so the field takes the full width. */}
+              {v.files.length > 0 && (
+                <Box flexDirection="column" gap="xs">
+                  <Text dimColor size="caption">
+                    Описание (необязательно)
+                  </Text>
+                  <Input
+                    key="message"
+                    placeholder="Пусто — описание составится само"
+                    value={clean(await read($, draft))}
+                    rows={2}
+                    onInput={value => update($, draft, () => value)}
+                    onSubmit={() => send($)}
+                  />
+                </Box>
+              )}
+              <Button key="send" variant="primary" onPress={() => send($)}>
+                {working ? working : v.remote.url ? 'Отправить в гит' : 'Сохранить коммит'}
+              </Button>
+            </Box>
+          )}
+        </Box>
+      )}
+      {noteRow}
+      {/* What GitHub holds now: stays put, so a past send never reads as fresh news. */}
+      {v.lastPushed.hash !== '' && (
+        <Box flexDirection="column">
+          <Text dimColor size="caption">
+            <Text color="success">✓</Text> Последнее в GitHub · {v.lastPushed.date}
+            {v.ahead > 0 ? ` · ещё не отправлено: ${v.ahead}` : ''}
+          </Text>
+          <Text dimColor size="caption" wrap="truncate-end">
+            {v.lastPushed.subject}
+          </Text>
+        </Box>
+      )}
+
+      <Text weight="semibold">Изменения ({v.files.length})</Text>
+      {v.files.length === 0 && <Text dimColor>Нет изменений — всё сохранено.</Text>}
+      {v.files.length > 0 && (
+        <Text dimColor size="caption">Нажмите на файл — откроется окно «Было / Стало».</Text>
+      )}
+      {v.files.slice(0, Math.min(showAll ? v.files.length : fileRoom, cap.files)).map(f => {
+        const isOpen = sd.source === 'work' && sd.path === f.path
+        const { name, dir } = splitPath(f.path)
+        const isAsking = cfm.kind === 'discard' && cfm.path === f.path
+        const isNew = f.code === '?' || f.code === 'A'
+        return (
+          <Box key={`file:${f.path}`} flexDirection="column">
+            {fileLine(
+              Box,
+              Text,
+              Button,
+              `file-btn:${f.path}`,
+              f.path,
+              name,
+              dir,
+              isOpen,
+              () => openWorkDiff($, f),
+              <Box flexDirection="row" alignItems="center" gap="xs" paddingRight={1}>
+                <Text color={codeColor(f.code)} size="caption">
+                  {STATUS_LETTER[f.code] ?? f.code}
+                </Text>
+                <Button key={`discard:${f.path}`} plain dimColor onPress={() => ask($, 'discard', f.path)}>
+                  ↺
+                </Button>
+              </Box>,
+            )}
+            {isAsking &&
+              confirmRow(
+                Box,
+                Text,
+                Button,
+                `discard:${f.path}`,
+                isNew
+                  ? `Удалить новый файл ${name}? Его не было в git — вернуть будет нельзя.`
+                  : `Вернуть ${name} как было? Ваши правки в нём пропадут.`,
+                isNew ? 'Удалить' : 'Вернуть',
+                () => discardFile($, f),
+                () => update($, confirm, () => NO_CONFIRM),
+              )}
+          </Box>
+        )
+      })}
+      {v.files.length > fileRoom && (
+        <Button key="files-more" plain dimColor onPress={() => update($, showAllFiles, x => !x)}>
+          {showAll ? '▴ Свернуть список' : `▾ и ещё ${v.files.length - fileRoom} — показать все`}
+        </Button>
+      )}
+      {showAll && cap.files < v.files.length && (
+        <Text dimColor size="caption" wrap="wrap">
+          {`Показаны ${cap.files} из ${v.files.length}: больше в панель не помещается.`}
+        </Text>
+      )}
+
+      {!v.remote.url && publishBlock}
+
+      {/* The title and, beside it, a search over every commit's message (empty: the last 15). */}
+      <Box flexDirection="row" alignItems="center" gap="sm">
+        <Text weight="semibold">История</Text>
+        <Box flexGrow={1} flexShrink={1} minWidth={0}>
+          <Input
+            key="history-search"
+            placeholder="Поиск по коммитам"
+            value={q}
+            onInput={async value => {
+              await update($, query, () => value)
+              // Not awaited: typing never waits on git.
+              void searchHistory($)
+            }}
+            onSubmit={() => searchHistory($, { now: true })}
+          />
+        </Box>
+      </Box>
+      {q !== '' && (
+        <Box flexDirection="row" alignItems="center" gap="sm">
+          <Text dimColor size="caption">
+            {v.commits.length === 0 ? 'Ничего не нашлось.' : `Найдено: ${v.commits.length}${v.commits.length >= 50 ? '+' : ''}`}
+          </Text>
+          <Button
+            key="history-search-clear"
+            plain
+            dimColor
+            onPress={async () => {
+              await update($, query, () => '')
+              await searchHistory($, { now: true })
+            }}
+          >
+            Сбросить поиск
+          </Button>
+        </Box>
+      )}
+      {v.commits.length === 0 && q === '' && <Text dimColor>Коммитов пока нет.</Text>}
+      {v.commits.length > 0 && (
+        <Text dimColor size="caption">Нажмите на коммит — откроются описание и файлы.</Text>
+      )}
+      {/* The history as a graph: a rail down the left, a dot per commit, and an
+          opened commit's own branch inside it (├ each file, └ the last). */}
+      {v.commits.slice(0, cap.commits).map((c, ci, shown) => {
+        const isOpen = cv.hash === c.hash
+        const isLast = ci === shown.length - 1
+        const dot = c.isPushed ? 'merged' : 'warning'
+        // An opened commit's rail is heavy and coloured from its title to its last file.
+        const rail = isOpen ? '┃' : '│'
+        const railColor = isOpen ? '#4f8cff' : undefined
+        const bodyLines = cv.body
+          .split('\n')
+          .slice(1)
+          .map(l => l.trimEnd())
+          .filter((l, i, all) => l !== '' || (i > 0 && all[i - 1] !== ''))
+          .flatMap(l => (l === '' ? [''] : wrapWords(l, Math.max(14, titleWidth - 4))))
+        while (bodyLines.length > 0 && bodyLines[0] === '') bodyLines.shift()
+        while (bodyLines.length > 0 && bodyLines[bodyLines.length - 1] === '') bodyLines.pop()
+        return (
+          <Box key={`commit:${c.hash}`} flexDirection="column">
+            {/* A button draws one line, so the title is cut into lines that fit,
+                each one pressable and all in one hover group: a press anywhere on
+                the title opens or closes it, and the whole title lights together. */}
+            {wrapWords(c.subject, titleWidth).map((line, i) => {
+              // The lines added and removed sit on the line below, so the title takes the full width.
+              const content = (
+                <Button
+                  key={i === 0 ? `commit-btn:${c.hash}` : `commit-btn:${c.hash}:${i}`}
+                  plain
+                  hover={{ scope: `ct-${c.hash}`, color: 'text' }}
+                  onPress={() => toggleCommit($, c.hash)}
+                >
+                  {i === 0 ? `${isOpen ? '▾' : '▸'} ${line}` : `   ${line}`}
+                </Button>
+              )
+              return railRow(
+                Box,
+                Text,
+                `t:${c.hash}:${i}`,
+                i === 0 ? '●' : rail,
+                i === 0 ? dot : railColor,
+                content,
+                undefined,
+                `ct-${c.hash}`,
+              )
+            })}
+            {railRow(
+              Box,
+              Text,
+              `m:${c.hash}`,
+              rail,
+              railColor,
+              <Text size="caption" wrap="truncate-end">
+                {c.added > 0 && <Text color="diffAdded">+{c.added} </Text>}
+                {c.removed > 0 && <Text color="diffRemoved">−{c.removed} </Text>}
+                {(c.added > 0 || c.removed > 0) && <Text dimColor>· </Text>}
+                {c.tags.map(tag => (
+                  <Text color="suggestion" weight="bold">{`🏷 ${tag} · `}</Text>
+                ))}
+                <Text color={dot}>
+                  {c.isPushed ? (c.pushedAt ? `в GitHub ${c.pushedAt}` : 'в GitHub') : 'не отправлен'}
+                </Text>
+              </Text>,
+            )}
+            {/* The repository, hash and date on a line of their own, so none is cut off. */}
+            {railRow(
+              Box,
+              Text,
+              `m2:${c.hash}`,
+              rail,
+              railColor,
+              <Text size="caption" dimColor wrap="truncate-end">
+                {repoLabel}
+                {' · '}
+                <Text mono>{c.hash}</Text>
+                {/* When it was made; left out where it is the same minute it reached GitHub. */}
+                {c.date !== c.pushedAt ? ` · создан ${c.date}` : ''}
+              </Text>,
+            )}
+            {isOpen && (
+              <Box flexDirection="column">
+                {bodyLines.map((l, i) =>
+                  railRow(
+                    Box,
+                    Text,
+                    `b:${c.hash}:${i}`,
+                    rail,
+                    railColor,
+                    <Text size="footnote" wrap="truncate-end">
+                      {l === '' ? ' ' : l}
+                    </Text>,
+                    '│',
+                  ),
+                )}
+                {v.remote.webUrl !== '' &&
+                  railRow(
+                    Box,
+                    Text,
+                    `l:${c.hash}`,
+                    rail,
+                    railColor,
+                    <Link href={`${v.remote.webUrl}/commit/${c.hash}`} label="Открыть на GitHub" />,
+                    '│',
+                  )}
+                {railRow(
+                  Box,
+                  Text,
+                  `rb:${c.hash}`,
+                  rail,
+                  railColor,
+                  <Button key={`rollback:${c.hash}`} plain dimColor onPress={() => ask($, 'rollback', '', c.hash)}>
+                    ↺ Откатить проект к этому моменту
+                  </Button>,
+                  '│',
+                )}
+                {railRow(
+                  Box,
+                  Text,
+                  `tg:${c.hash}`,
+                  rail,
+                  railColor,
+                  <Button key={`tag:${c.hash}`} plain dimColor onPress={() => startTag($, c.hash)}>
+                    🏷 Поставить версию
+                  </Button>,
+                  '│',
+                )}
+                {railRow(
+                  Box,
+                  Text,
+                  `cp:${c.hash}`,
+                  rail,
+                  railColor,
+                  <Button
+                    key={`copy:${c.hash}`}
+                    plain
+                    dimColor
+                    onPress={press => copyHash($, c.hash, (press as { surface?: string })?.surface)}
+                  >
+                    {`⧉ Скопировать номер ${c.hash}`}
+                  </Button>,
+                  '│',
+                )}
+                {td.hash === c.hash &&
+                  railRow(
+                    Box,
+                    Text,
+                    `tgf:${c.hash}`,
+                    rail,
+                    railColor,
+                    <Box flexDirection="column" gap="xs" borderStyle="round" borderColor="suggestion" paddingX="sm" paddingY="xs">
+                      <Text size="caption" wrap="wrap">
+                        Версия отмечает этот коммит как выпуск (сайт, APK, EXE) — её видно здесь и на GitHub.
+                      </Text>
+                      <Input
+                        key={`tag-name:${c.hash}`}
+                        value={td.name}
+                        placeholder="v1.0.0"
+                        onInput={value => update($, tagDraft, d => ({ ...d, name: value }))}
+                        onSubmit={() => createTag($)}
+                      />
+                      <Box flexDirection="row" flexWrap="wrap" gap="sm">
+                        <Button key={`tag:${c.hash}:yes`} variant="primary" onPress={() => createTag($)}>
+                          Поставить
+                        </Button>
+                        <Button key={`tag:${c.hash}:no`} dimColor onPress={() => update($, tagDraft, () => NO_TAG)}>
+                          Отмена
+                        </Button>
+                      </Box>
+                    </Box>,
+                    '│',
+                  )}
+                {cfm.kind === 'rollback' &&
+                  cfm.hash === c.hash &&
+                  railRow(
+                    Box,
+                    Text,
+                    `rbc:${c.hash}`,
+                    rail,
+                    railColor,
+                    confirmRow(
+                      Box,
+                      Text,
+                      Button,
+                      `rollback:${c.hash}`,
+                      `Вернуть все файлы проекта к версии ${c.hash}? История сохранится: откат появится в «Изменениях», ` +
+                        'и в GitHub он уйдёт только после «Отправить в гит».',
+                      'Откатить',
+                      () => rollbackTo($, c.hash),
+                      () => update($, confirm, () => NO_CONFIRM),
+                    ),
+                    '│',
+                  )}
+                {railRow(
+                  Box,
+                  Text,
+                  `fh:${c.hash}`,
+                  rail,
+                  railColor,
+                  <Text dimColor size="caption">
+                    Файлы ({cv.files.length}) — нажмите, откроется «Было / Стало»
+                  </Text>,
+                  '│',
+                )}
+                {cv.files.map((cf, fi) => {
+                  const isFileOpen = sd.source === 'commit' && sd.hash === c.hash && sd.path === cf.path
+                  const isLastFile = fi === cv.files.length - 1
+                  const { name, dir } = splitPath(cf.path)
+                  return (
+                    <Box key={`cfile:${c.hash}:${cf.path}`} flexDirection="column">
+                      {railRow(
+                        Box,
+                        Text,
+                        `f:${c.hash}:${cf.path}`,
+                        rail,
+                        railColor,
+                        fileLine(
+                          Box,
+                          Text,
+                          Button,
+                          `cfile-btn:${c.hash}:${cf.path}`,
+                          cf.path,
+                          name,
+                          dir,
+                          isFileOpen,
+                          () => openCommitDiff($, c.hash, cf.path),
+                          // Going back to this version is offered only once the file is open
+                          // (the person has seen «Было / Стало»), in place of its counts.
+                          <Box flexDirection="row" alignItems="center" gap="xs" paddingRight={1}>
+                            {isFileOpen && (
+                              <Button
+                                key={`restore:${c.hash}:${cf.path}`}
+                                plain
+                                dimColor
+                                hover={{ scope: `rh:${c.hash}:${fi}`.slice(0, 64) }}
+                                onPress={() => ask($, 'restoreFile', cf.path, c.hash)}
+                              >
+                                ↺
+                              </Button>
+                            )}
+                            <Text size="caption">
+                              {cf.added !== '' && <Text color="diffAdded">+{cf.added} </Text>}
+                              {cf.removed !== '' && <Text color="diffRemoved">−{cf.removed}</Text>}
+                            </Text>
+                          </Box>,
+                        ),
+                        isLastFile ? '└' : '├',
+                      )}
+                      {/* What «↺ Вернуть» does, shown while the pointer is on it. */}
+                      {isFileOpen && (
+                        <Box display="none" hover={{ scope: `rh:${c.hash}:${fi}`, display: 'flex' }}>
+                          {railRow(
+                            Box,
+                            Text,
+                            `rh:${c.hash}:${cf.path}`,
+                            rail,
+                            railColor,
+                            <Box paddingLeft={4} paddingRight={1}>
+                              <Text dimColor size="caption" wrap="wrap">
+                                Вернуть этот файл к виду из этого коммита. Меняется только он; правка
+                                появится в «Изменениях», её можно отменить.
+                              </Text>
+                            </Box>,
+                            '│',
+                          )}
+                        </Box>
+                      )}
+                      {cfm.kind === 'restoreFile' &&
+                        cfm.hash === c.hash &&
+                        cfm.path === cf.path &&
+                        railRow(
+                          Box,
+                          Text,
+                          `rfc:${c.hash}:${cf.path}`,
+                          rail,
+                          railColor,
+                          confirmRow(
+                            Box,
+                            Text,
+                            Button,
+                            `restore:${c.hash}:${cf.path}`,
+                            `Вернуть ${name} к версии ${c.hash}? Текущее содержимое файла заменится; ` +
+                              'изменение появится в «Изменениях».',
+                            'Вернуть',
+                            () => restoreFileTo($, c.hash, cf.path),
+                            () => update($, confirm, () => NO_CONFIRM),
+                          ),
+                          '│',
+                        )}
+                    </Box>
+                  )
+                })}
+              </Box>
+            )}
+            {!isLast && railRow(Box, Text, `g:${c.hash}`, '│', undefined, <Text size="caption">{' '}</Text>)}
+          </Box>
+        )
+      })}
+      {cap.commits < v.commits.length && (
+        <Text dimColor size="caption" wrap="wrap">
+          {`Показаны ${cap.commits} из ${v.commits.length} коммитов: больше в панель не помещается. Найдите нужный через поиск.`}
+        </Text>
+      )}
+    </Box>
+  )
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -1881,637 +2568,39 @@ export const register: Register = on => {
     return renderSide($, Box, Text, Button, await read($, sideDiff), await read($, explain))
   })
 
+  // A throw while drawing would leave the pane blank. Show what went wrong instead,
+  // and change no state here: a write from inside a drawing asks for another drawing,
+  // which would throw again and redraw without end, so no press could land.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button, Input, Select, Link } = $.ui.resolve(e)
-    const v = await read($, view)
-    const working = await read($, busy)
-    const n = await read($, note)
-    const sd = await read($, sideDiff)
-    const rv = await read($, review)
-    const cfm = await read($, confirm)
-    const q = await read($, query)
-    const td = await read($, tagDraft)
-    const cv = await read($, commitView)
-    const s = await read($, setup)
-    const showAll = await read($, showAllFiles)
-    const rows = e.viewport?.rows ?? 30
-    const fileRoom = Math.max(3, Math.min(14, Math.floor(rows / 3)))
-    // Characters a commit title line holds: the pane's width less the card's frame and the arrow.
-    const titleWidth = Math.max(18, ((e.props as any)?.bodyColumns ?? 40) - 6)
-
-    const noteRow = n.text !== '' && (
-      <Text color={n.isError ? 'error' : 'success'} wrap="wrap">
-        {n.text}
-      </Text>
-    )
-    const busyRow = working !== '' && <Text color="warning">{working}</Text>
-
-    const publishBlock = (
-      <Box flexDirection="column" gap="xs" borderStyle="round" borderDimColor paddingX="sm" paddingY="xs">
-        <Text weight="semibold">Опубликовать на GitHub</Text>
-        {!s.ghChecked && <Text dimColor>Проверяю, подключён ли GitHub…</Text>}
-        {s.ghChecked && !s.ghUser && (
-          <Text color="warning" wrap="wrap">
-            GitHub CLI не подключён на этом компьютере. Попросите Claude: «помоги войти в GitHub».
-          </Text>
-        )}
-        {s.ghUser !== '' && (
-          <Box flexDirection="column" gap="xs">
-            <Text dimColor size="caption">Аккаунт: {s.ghUser}</Text>
-            <Input
-              key="repo-name"
-              label="Название репозитория"
-              value={s.repoName}
-              placeholder="my-project"
-              onInput={value => update($, setup, x => ({ ...x, repoName: value }))}
-              onSubmit={() => publish($)}
-            />
-            <Select
-              key="visibility"
-              label="Кто видит"
-              value={s.isPrivate ? 'private' : 'public'}
-              options={[
-                { value: 'private', label: 'Приватный — только вы (рекомендую)' },
-                { value: 'public', label: 'Публичный — виден всем' },
-              ]}
-              onSelect={value => update($, setup, x => ({ ...x, isPrivate: value !== 'public' }))}
-            />
-            <Button key="publish" variant="primary" onPress={() => publish($)}>
-              Опубликовать
-            </Button>
-          </Box>
-        )}
-      </Box>
-    )
-
-    // ----- no repository yet -----
-    if (!v.hasRepo) {
-      const broad = isTooBroad(v.folder)
+    try {
+      let tree = await drawPane($, e)
+      // The app draws nothing for a pane past 100,000 characters: a long history
+      // or list of changes is cut until the drawing fits, and the panel says so.
+      try {
+        const v = await read($, view)
+        const cap: PaneCap = { commits: v.commits.length, files: v.files.length }
+        for (let tries = 0; tries < 10 && JSON.stringify(tree).length > PANE_BUDGET; tries++) {
+          if (cap.commits > 3) cap.commits = Math.floor(cap.commits * 0.6)
+          else if (cap.files > 5) cap.files = Math.floor(cap.files * 0.6)
+          else if (cap.commits > 0) cap.commits -= 1
+          else break
+          tree = await drawPane($, e, cap)
+        }
+      } catch {}
+      return tree
+    } catch (err) {
+      const { Box, Text, Button } = $.ui.resolve(e)
+      const stack = String((err as any)?.stack ?? '').split('\n').slice(0, 6).join('\n')
       return (
-        <Box flexDirection="column" gap="sm">
-          <Text weight="semibold">Эта папка ещё не в git</Text>
-          <Text dimColor wrap="wrap">
-            {v.folder}
-          </Text>
-          {broad ? (
-            <Text color="warning" wrap="wrap">
-              Это диск или домашняя папка — репозиторий здесь создавать не стоит. Откройте сессию в папке проекта.
-            </Text>
-          ) : s.mode === 'connect' ? (
-            <Box flexDirection="column" gap="sm">
-              <Text weight="semibold">Подключить существующий репозиторий</Text>
-              <Text dimColor size="caption" wrap="wrap">
-                История скачается из GitHub. Файлы этой папки не удаляются: то, что отличается, появится в «Изменениях».
-              </Text>
-              {s.repos.length > 0 && (
-                <Select
-                  key="pick-repo"
-                  label="Ваши репозитории"
-                  options={s.repos.map(r => ({
-                    value: r.url,
-                    label: `${r.slug}${r.isPrivate ? ' 🔒' : ''}`,
-                  }))}
-                  value={s.url || undefined}
-                  onSelect={value => update($, setup, x => ({ ...x, url: value }))}
-                />
-              )}
-              {s.ghChecked && !s.ghUser && (
-                <Text dimColor size="caption" wrap="wrap">
-                  GitHub CLI не подключён — список ваших репозиториев недоступен, но можно вставить ссылку.
-                </Text>
-              )}
-              <Input
-                key="repo-url"
-                label="Ссылка на репозиторий"
-                value={s.url}
-                placeholder="https://github.com/имя/репозиторий"
-                onInput={value => update($, setup, x => ({ ...x, url: value }))}
-                onSubmit={value => connect($, value)}
-              />
-              <Box flexDirection="row" flexWrap="wrap" gap="sm">
-                <Button key="connect" variant="primary" onPress={async () => connect($, (await read($, setup)).url)}>
-                  Подключить
-                </Button>
-                <Button key="connect-cancel" dimColor onPress={() => update($, setup, x => ({ ...x, mode: '' as const }))}>
-                  Назад
-                </Button>
-              </Box>
-            </Box>
-          ) : (
-            <Box flexDirection="column" gap="sm">
-              <Button key="create" variant="primary" onPress={() => createRepo($)}>
-                Создать репозиторий
-              </Button>
-              <Text dimColor size="caption" wrap="wrap">
-                Новый git в этой папке, .gitignore (без node_modules, ключей и .env) и первый коммит.
-              </Text>
-              <Button key="open-connect" onPress={() => openConnect($)}>
-                Подключить существующий
-              </Button>
-              <Text dimColor size="caption" wrap="wrap">
-                Если проект уже есть на GitHub — выберите его из списка или вставьте ссылку.
-              </Text>
-            </Box>
-          )}
-          {busyRow}
-          {noteRow}
+        <Box flexDirection="column" gap="xs">
+          <Text color="error" wrap="wrap">Панель Git не смогла отрисоваться.</Text>
+          <Text wrap="wrap">{String((err as any)?.message ?? err)}</Text>
+          {stack !== '' && <Text dimColor wrap="wrap">{stack}</Text>}
+          <Button key="reset-pane" onPress={() => resetPane($)}>
+            Сбросить панель
+          </Button>
         </Box>
       )
     }
-
-    // ----- a repository -----
-    const repoLabel = v.remote.slug || folderName(v.folder)
-    return (
-      <Box flexDirection="column" gap="sm">
-        <Box flexDirection="column" gap="xs">
-          <Box flexDirection="column">
-            {v.remote.webUrl ? (
-              <Link href={v.remote.webUrl} label={repoLabel} />
-            ) : (
-              <Text weight="semibold">{repoLabel}</Text>
-            )}
-            <Text dimColor size="caption">
-              ветка {v.branch || '—'}
-              {!v.remote.url ? ' · нет на GitHub' : ''}
-              {v.ahead > 0 ? ` · не отправлено: ${v.ahead}` : ''}
-              {v.behind > 0 ? ` · новое в GitHub: ${v.behind}` : ''}
-            </Text>
-          </Box>
-          <Box flexDirection="row" gap="xs">
-            <Button key="refresh" dimColor onPress={() => refresh($, { fetch: true })}>
-              Обновить
-            </Button>
-            <Button key="reload-plugin" dimColor onPress={() => reloadPlugin($)}>
-              Перезапустить
-            </Button>
-          </Box>
-        </Box>
-
-        {v.error !== '' && <Text color="error">{v.error}</Text>}
-
-        {v.behind > 0 && (
-          <Button key="pull" onPress={() => pull($)}>
-            {`Получить из GitHub (${v.behind})`}
-          </Button>
-        )}
-
-        {/* Sending sits above the list, so the button is in reach however many files changed. */}
-        {(rv.isOpen || v.files.length > 0 || v.ahead > 0) && (
-          <Box flexDirection="column" gap="sm">
-            {rv.isOpen ? (
-              // Step two of sending: the message to read and edit before anything is committed.
-              <Box flexDirection="column" gap="xs" borderStyle="round" borderColor="suggestion" paddingX="sm" paddingY="xs">
-                <Text weight="semibold">Проверьте описание ({rv.files} {rv.files === 1 ? 'файл' : 'файлов'})</Text>
-                <Text dimColor size="caption">
-                  Его можно поправить. Первая строка — заголовок коммита.
-                </Text>
-                <Input
-                  key="review-message"
-                  value={rv.message}
-                  rows={6}
-                  onInput={value => update($, review, r => ({ ...r, message: value }))}
-                  onSubmit={() => confirmSend($)}
-                />
-                {/* In a narrow panel «Отмена» goes to the next line instead of being cut off. */}
-                <Box flexDirection="row" flexWrap="wrap" gap="sm">
-                  <Button key="review-confirm" variant="primary" onPress={() => confirmSend($)}>
-                    {working ? working : v.remote.url ? 'Подтвердить и отправить' : 'Подтвердить коммит'}
-                  </Button>
-                  <Button key="review-cancel" dimColor onPress={() => cancelSend($)}>
-                    Отмена
-                  </Button>
-                </Box>
-              </Box>
-            ) : (
-              <Box flexDirection="column" gap="sm">
-                {/* The caption sits on its own line above, so the field takes the full width. */}
-                {v.files.length > 0 && (
-                  <Box flexDirection="column" gap="xs">
-                    <Text dimColor size="caption">
-                      Описание (необязательно)
-                    </Text>
-                    <Input
-                      key="message"
-                      placeholder="Пусто — описание составится само"
-                      value={await read($, draft)}
-                      rows={2}
-                      onInput={value => update($, draft, () => value)}
-                      onSubmit={() => send($)}
-                    />
-                  </Box>
-                )}
-                <Button key="send" variant="primary" onPress={() => send($)}>
-                  {working ? working : v.remote.url ? 'Отправить в гит' : 'Сохранить коммит'}
-                </Button>
-              </Box>
-            )}
-          </Box>
-        )}
-        {noteRow}
-        {/* What GitHub holds now: stays put, so a past send never reads as fresh news. */}
-        {v.lastPushed.hash !== '' && (
-          <Box flexDirection="column">
-            <Text dimColor size="caption">
-              <Text color="success">✓</Text> Последнее в GitHub · {v.lastPushed.date}
-              {v.ahead > 0 ? ` · ещё не отправлено: ${v.ahead}` : ''}
-            </Text>
-            <Text dimColor size="caption" wrap="truncate-end">
-              {v.lastPushed.subject}
-            </Text>
-          </Box>
-        )}
-
-        <Text weight="semibold">Изменения ({v.files.length})</Text>
-        {v.files.length === 0 && <Text dimColor>Нет изменений — всё сохранено.</Text>}
-        {v.files.length > 0 && (
-          <Text dimColor size="caption">Нажмите на файл — откроется окно «Было / Стало».</Text>
-        )}
-        {v.files.slice(0, showAll ? v.files.length : fileRoom).map(f => {
-          const isOpen = sd.source === 'work' && sd.path === f.path
-          const { name, dir } = splitPath(f.path)
-          const isAsking = cfm.kind === 'discard' && cfm.path === f.path
-          const isNew = f.code === '?' || f.code === 'A'
-          return (
-            <Box key={`file:${f.path}`} flexDirection="column">
-              {fileLine(
-                Box,
-                Text,
-                Button,
-                `file-btn:${f.path}`,
-                f.path,
-                name,
-                dir,
-                isOpen,
-                () => openWorkDiff($, f),
-                <Box flexDirection="row" alignItems="center" gap="xs" paddingRight={1}>
-                  <Text color={codeColor(f.code)} size="caption">
-                    {STATUS_LETTER[f.code] ?? f.code}
-                  </Text>
-                  <Button key={`discard:${f.path}`} plain dimColor onPress={() => ask($, 'discard', f.path)}>
-                    ↺
-                  </Button>
-                </Box>,
-              )}
-              {isAsking &&
-                confirmRow(
-                  Box,
-                  Text,
-                  Button,
-                  `discard:${f.path}`,
-                  isNew
-                    ? `Удалить новый файл ${name}? Его не было в git — вернуть будет нельзя.`
-                    : `Вернуть ${name} как было? Ваши правки в нём пропадут.`,
-                  isNew ? 'Удалить' : 'Вернуть',
-                  () => discardFile($, f),
-                  () => update($, confirm, () => NO_CONFIRM),
-                )}
-            </Box>
-          )
-        })}
-        {v.files.length > fileRoom && (
-          <Button key="files-more" plain dimColor onPress={() => update($, showAllFiles, x => !x)}>
-            {showAll ? '▴ Свернуть список' : `▾ и ещё ${v.files.length - fileRoom} — показать все`}
-          </Button>
-        )}
-
-        {!v.remote.url && publishBlock}
-
-        {/* The title and, beside it, a search over every commit's message (empty: the last 15). */}
-        <Box flexDirection="row" alignItems="center" gap="sm">
-          <Text weight="semibold">История</Text>
-          <Box flexGrow={1} flexShrink={1} minWidth={0}>
-            <Input
-              key="history-search"
-              placeholder="Поиск по коммитам"
-              value={q}
-              onInput={async value => {
-                await update($, query, () => value)
-                // Not awaited: typing never waits on git.
-                void searchHistory($)
-              }}
-              onSubmit={() => searchHistory($, { now: true })}
-            />
-          </Box>
-        </Box>
-        {q !== '' && (
-          <Box flexDirection="row" alignItems="center" gap="sm">
-            <Text dimColor size="caption">
-              {v.commits.length === 0 ? 'Ничего не нашлось.' : `Найдено: ${v.commits.length}${v.commits.length >= 50 ? '+' : ''}`}
-            </Text>
-            <Button
-              key="history-search-clear"
-              plain
-              dimColor
-              onPress={async () => {
-                await update($, query, () => '')
-                await searchHistory($, { now: true })
-              }}
-            >
-              Сбросить поиск
-            </Button>
-          </Box>
-        )}
-        {v.commits.length === 0 && q === '' && <Text dimColor>Коммитов пока нет.</Text>}
-        {v.commits.length > 0 && (
-          <Text dimColor size="caption">Нажмите на коммит — откроются описание и файлы.</Text>
-        )}
-        {/* The history as a graph: a rail down the left, a dot per commit, and an
-            opened commit's own branch inside it (├ each file, └ the last). */}
-        {v.commits.map((c, ci) => {
-          const isOpen = cv.hash === c.hash
-          const isLast = ci === v.commits.length - 1
-          const dot = c.isPushed ? 'merged' : 'warning'
-          // An opened commit's rail is heavy and coloured from its title to its last file.
-          const rail = isOpen ? '┃' : '│'
-          const railColor = isOpen ? '#4f8cff' : undefined
-          const bodyLines = cv.body
-            .split('\n')
-            .slice(1)
-            .map(l => l.trimEnd())
-            .filter((l, i, all) => l !== '' || (i > 0 && all[i - 1] !== ''))
-            .flatMap(l => (l === '' ? [''] : wrapWords(l, Math.max(14, titleWidth - 4))))
-          while (bodyLines.length > 0 && bodyLines[0] === '') bodyLines.shift()
-          while (bodyLines.length > 0 && bodyLines[bodyLines.length - 1] === '') bodyLines.pop()
-          return (
-            <Box key={`commit:${c.hash}`} flexDirection="column">
-              {/* A button draws one line, so the title is cut into lines that fit,
-                  each one pressable and all in one hover group: a press anywhere on
-                  the title opens or closes it, and the whole title lights together. */}
-              {wrapWords(c.subject, titleWidth).map((line, i) => {
-                // The lines added and removed sit on the line below, so the title takes the full width.
-                const content = (
-                  <Button
-                    key={i === 0 ? `commit-btn:${c.hash}` : `commit-btn:${c.hash}:${i}`}
-                    plain
-                    hover={{ scope: `ct-${c.hash}`, color: 'text' }}
-                    onPress={() => toggleCommit($, c.hash)}
-                  >
-                    {i === 0 ? `${isOpen ? '▾' : '▸'} ${line}` : `   ${line}`}
-                  </Button>
-                )
-                return railRow(
-                  Box,
-                  Text,
-                  `t:${c.hash}:${i}`,
-                  i === 0 ? '●' : rail,
-                  i === 0 ? dot : railColor,
-                  content,
-                  undefined,
-                  `ct-${c.hash}`,
-                )
-              })}
-              {railRow(
-                Box,
-                Text,
-                `m:${c.hash}`,
-                rail,
-                railColor,
-                <Text size="caption" wrap="truncate-end">
-                  {c.added > 0 && <Text color="diffAdded">+{c.added} </Text>}
-                  {c.removed > 0 && <Text color="diffRemoved">−{c.removed} </Text>}
-                  {(c.added > 0 || c.removed > 0) && <Text dimColor>· </Text>}
-                  {c.tags.map(tag => (
-                    <Text color="suggestion" weight="bold">{`🏷 ${tag} · `}</Text>
-                  ))}
-                  <Text color={dot}>
-                    {c.isPushed ? (c.pushedAt ? `в GitHub ${c.pushedAt}` : 'в GitHub') : 'не отправлен'}
-                  </Text>
-                </Text>,
-              )}
-              {/* The repository, hash and date on a line of their own, so none is cut off. */}
-              {railRow(
-                Box,
-                Text,
-                `m2:${c.hash}`,
-                rail,
-                railColor,
-                <Text size="caption" dimColor wrap="truncate-end">
-                  {repoLabel}
-                  {' · '}
-                  <Text mono>{c.hash}</Text>
-                  {/* When it was made; left out where it is the same minute it reached GitHub. */}
-                  {c.date !== c.pushedAt ? ` · создан ${c.date}` : ''}
-                </Text>,
-              )}
-              {isOpen && (
-                <Box flexDirection="column">
-                  {bodyLines.map((l, i) =>
-                    railRow(
-                      Box,
-                      Text,
-                      `b:${c.hash}:${i}`,
-                      rail,
-                      railColor,
-                      <Text size="footnote" wrap="truncate-end">
-                        {l === '' ? ' ' : l}
-                      </Text>,
-                      '│',
-                    ),
-                  )}
-                  {v.remote.webUrl !== '' &&
-                    railRow(
-                      Box,
-                      Text,
-                      `l:${c.hash}`,
-                      rail,
-                      railColor,
-                      <Link href={`${v.remote.webUrl}/commit/${c.hash}`} label="Открыть на GitHub" />,
-                      '│',
-                    )}
-                  {railRow(
-                    Box,
-                    Text,
-                    `rb:${c.hash}`,
-                    rail,
-                    railColor,
-                    <Button key={`rollback:${c.hash}`} plain dimColor onPress={() => ask($, 'rollback', '', c.hash)}>
-                      ↺ Откатить проект к этому моменту
-                    </Button>,
-                    '│',
-                  )}
-                  {railRow(
-                    Box,
-                    Text,
-                    `tg:${c.hash}`,
-                    rail,
-                    railColor,
-                    <Button key={`tag:${c.hash}`} plain dimColor onPress={() => startTag($, c.hash)}>
-                      🏷 Поставить версию
-                    </Button>,
-                    '│',
-                  )}
-                  {railRow(
-                    Box,
-                    Text,
-                    `cp:${c.hash}`,
-                    rail,
-                    railColor,
-                    <Button
-                      key={`copy:${c.hash}`}
-                      plain
-                      dimColor
-                      onPress={press => copyHash($, c.hash, (press as { surface?: string })?.surface)}
-                    >
-                      {`⧉ Скопировать номер ${c.hash}`}
-                    </Button>,
-                    '│',
-                  )}
-                  {td.hash === c.hash &&
-                    railRow(
-                      Box,
-                      Text,
-                      `tgf:${c.hash}`,
-                      rail,
-                      railColor,
-                      <Box flexDirection="column" gap="xs" borderStyle="round" borderColor="suggestion" paddingX="sm" paddingY="xs">
-                        <Text size="caption" wrap="wrap">
-                          Версия отмечает этот коммит как выпуск (сайт, APK, EXE) — её видно здесь и на GitHub.
-                        </Text>
-                        <Input
-                          key={`tag-name:${c.hash}`}
-                          value={td.name}
-                          placeholder="v1.0.0"
-                          onInput={value => update($, tagDraft, d => ({ ...d, name: value }))}
-                          onSubmit={() => createTag($)}
-                        />
-                        <Box flexDirection="row" flexWrap="wrap" gap="sm">
-                          <Button key={`tag:${c.hash}:yes`} variant="primary" onPress={() => createTag($)}>
-                            Поставить
-                          </Button>
-                          <Button key={`tag:${c.hash}:no`} dimColor onPress={() => update($, tagDraft, () => NO_TAG)}>
-                            Отмена
-                          </Button>
-                        </Box>
-                      </Box>,
-                      '│',
-                    )}
-                  {cfm.kind === 'rollback' &&
-                    cfm.hash === c.hash &&
-                    railRow(
-                      Box,
-                      Text,
-                      `rbc:${c.hash}`,
-                      rail,
-                      railColor,
-                      confirmRow(
-                        Box,
-                        Text,
-                        Button,
-                        `rollback:${c.hash}`,
-                        `Вернуть все файлы проекта к версии ${c.hash}? История сохранится: откат появится в «Изменениях», ` +
-                          'и в GitHub он уйдёт только после «Отправить в гит».',
-                        'Откатить',
-                        () => rollbackTo($, c.hash),
-                        () => update($, confirm, () => NO_CONFIRM),
-                      ),
-                      '│',
-                    )}
-                  {railRow(
-                    Box,
-                    Text,
-                    `fh:${c.hash}`,
-                    rail,
-                    railColor,
-                    <Text dimColor size="caption">
-                      Файлы ({cv.files.length}) — нажмите, откроется «Было / Стало»
-                    </Text>,
-                    '│',
-                  )}
-                  {cv.files.map((cf, fi) => {
-                    const isFileOpen = sd.source === 'commit' && sd.hash === c.hash && sd.path === cf.path
-                    const isLastFile = fi === cv.files.length - 1
-                    const { name, dir } = splitPath(cf.path)
-                    return (
-                      <Box key={`cfile:${c.hash}:${cf.path}`} flexDirection="column">
-                        {railRow(
-                          Box,
-                          Text,
-                          `f:${c.hash}:${cf.path}`,
-                          rail,
-                          railColor,
-                          fileLine(
-                            Box,
-                            Text,
-                            Button,
-                            `cfile-btn:${c.hash}:${cf.path}`,
-                            cf.path,
-                            name,
-                            dir,
-                            isFileOpen,
-                            () => openCommitDiff($, c.hash, cf.path),
-                            // Going back to this version is offered only once the file is open
-                            // (the person has seen «Было / Стало»), in place of its counts.
-                            <Box flexDirection="row" alignItems="center" gap="xs" paddingRight={1}>
-                              {isFileOpen && (
-                                <Button
-                                  key={`restore:${c.hash}:${cf.path}`}
-                                  plain
-                                  dimColor
-                                  hover={{ scope: `rh:${c.hash}:${fi}`.slice(0, 64) }}
-                                  onPress={() => ask($, 'restoreFile', cf.path, c.hash)}
-                                >
-                                  ↺
-                                </Button>
-                              )}
-                              <Text size="caption">
-                                {cf.added !== '' && <Text color="diffAdded">+{cf.added} </Text>}
-                                {cf.removed !== '' && <Text color="diffRemoved">−{cf.removed}</Text>}
-                              </Text>
-                            </Box>,
-                          ),
-                          isLastFile ? '└' : '├',
-                        )}
-                        {/* What «↺ Вернуть» does, shown while the pointer is on it. */}
-                        {isFileOpen && (
-                          <Box display="none" hover={{ scope: `rh:${c.hash}:${fi}`, display: 'flex' }}>
-                            {railRow(
-                              Box,
-                              Text,
-                              `rh:${c.hash}:${cf.path}`,
-                              rail,
-                              railColor,
-                              <Box paddingLeft={4} paddingRight={1}>
-                                <Text dimColor size="caption" wrap="wrap">
-                                  Вернуть этот файл к виду из этого коммита. Меняется только он; правка
-                                  появится в «Изменениях», её можно отменить.
-                                </Text>
-                              </Box>,
-                              '│',
-                            )}
-                          </Box>
-                        )}
-                        {cfm.kind === 'restoreFile' &&
-                          cfm.hash === c.hash &&
-                          cfm.path === cf.path &&
-                          railRow(
-                            Box,
-                            Text,
-                            `rfc:${c.hash}:${cf.path}`,
-                            rail,
-                            railColor,
-                            confirmRow(
-                              Box,
-                              Text,
-                              Button,
-                              `restore:${c.hash}:${cf.path}`,
-                              `Вернуть ${name} к версии ${c.hash}? Текущее содержимое файла заменится; ` +
-                                'изменение появится в «Изменениях».',
-                              'Вернуть',
-                              () => restoreFileTo($, c.hash, cf.path),
-                              () => update($, confirm, () => NO_CONFIRM),
-                            ),
-                            '│',
-                          )}
-                      </Box>
-                    )
-                  })}
-                </Box>
-              )}
-              {!isLast && railRow(Box, Text, `g:${c.hash}`, '│', undefined, <Text size="caption">{' '}</Text>)}
-            </Box>
-          )
-        })}
-      </Box>
-    )
   })
 }

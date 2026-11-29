@@ -53,6 +53,8 @@ function fakeTools(state: { hasRepo: boolean; ran: string[] }) {
       return ok(`\x1eabc1234\x1f22.11 19:33\x1f${LONG_SUBJECT}\n\n 1 file changed, 5 insertions(+), 2 deletions(-)\n`)
     if (cmd.startsWith('diff --no-color -U3 HEAD -- src/app/page.tsx'))
       return ok('diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -9,3 +9,3 @@\n context\n-old line\n+new line\n tail\n')
+    if (cmd.startsWith('show -s --format=%B abc1234') && (state as any).tabBody)
+      return ok(`${LONG_SUBJECT}\n\n\t- пункт с табуляцией\r\n`)
     if (cmd.startsWith('show -s --format=%B abc1234')) return ok(`${LONG_SUBJECT}\n\n- пункт первый\n`)
     if (cmd.startsWith('show --no-color --numstat')) return ok('5\t2\tsrc/components/BookmarkFavicon.tsx\n')
     if (cmd.startsWith('show --no-color -U3 --format= abc1234 -- src/components/BookmarkFavicon.tsx'))
@@ -302,3 +304,58 @@ for (const surface of ['terminal', 'desktop'] as const) {
   })
 }
 
+
+
+// A tab or a carriage return in what git gives (here an opened commit's message)
+// must not make the app refuse the whole pane and leave it blank.
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`control characters from git do not blank the pane (${surface})`, async ($, on) => {
+    const state = { hasRepo: true, ran: [] as string[], tabBody: true }
+    wire(on, state)
+    await $.session.start({ cwd: 'C:/repo', surface, isInteractive: true })
+    const ui = await $.ui.mount(pane('git-panel', surface))
+    await ui.press({ key: 'commit-btn:abc1234' })
+    expect(await ui.find({ type: 'Text', text: /пункт с табуляцией/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /не смогла отрисоваться/ })).toBeUndefined()
+    await ui.unmount()
+  })
+}
+
+// The app refuses a pane past 100,000 characters and leaves it blank: a long
+// history (here 60 commits with 12 changed files) must be cut to fit.
+const okRun = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`a long history is cut to what the app will draw (${surface})`, async ($, on) => {
+    const n = 60
+    on('process.run', (_: unknown, e: any) => {
+      const cmd = e.argv.filter((a: string) => a !== '-c' && a !== 'core.quotepath=false').slice(1).join(' ')
+      if (cmd.startsWith('rev-parse --show-toplevel')) return okRun('C:/repo\n')
+      if (cmd.startsWith('remote get-url')) return okRun('https://github.com/a/n-todo-monorepo.git\n')
+      if (cmd.startsWith('status')) {
+        const files = Array.from({ length: 12 }, (_, i) => ` M apps/desktop/src/modules/crm/components/CRMNotificationsModal${i}.tsx`).join('\n')
+        return okRun(`## master...origin/master\n${files}\n`)
+      }
+      if (cmd.startsWith('log -1 ')) return okRun('abc0000\x1f22.11 19:33\x1fпрошлая\n')
+      if (cmd.startsWith('log')) {
+        let out = ''
+        for (let i = 0; i < n; i++) out += `\x1eabc${String(i).padStart(4, '0')}\x1f22.11 19:33\x1ffeat(fire-do): листание фото в просмотре и меню задачи на телефоне ${i}\x1f${i === 0 ? 'HEAD -> master, origin/master' : ''}\n\n 3 files changed, 50 insertions(+), 20 deletions(-)\n`
+        return okRun(out)
+      }
+      return okRun('')
+    })
+    on('command.register', () => ({ value: { command: 'git' } }))
+    on('ui.open', () => ({ value: { isPlaced: true } }))
+    on('fs.exists', () => ({ value: false }))
+    on('fs.stat', () => ({ deny: 'no file' }))
+    on('fs.write', () => ({ value: undefined }))
+    on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: 'C:/data' } }))
+    on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
+    await $.session.start({ cwd: 'C:/repo', surface, isInteractive: true })
+    const ui = await $.ui.mount({ plugin: 'git-panel', component: 'Pane', requestId: 'git-panel', surface,
+      props: { title: 'Git', isFocused: false, bodyColumns: 50, placement: 'dock', scroll: { offset: 0, bodyRows: 60 }, view: {} } } as any)
+    // 60 commits do not fit in one drawing: fewer are shown, and the panel says so.
+    expect(await ui.find({ type: 'Text', text: /Показаны \d+ из 60 коммитов/ })).toBeDefined()
+    expect(await ui.find({ key: 'commit-btn:abc0000' })).toBeDefined()
+    await ui.unmount()
+  })
+}
