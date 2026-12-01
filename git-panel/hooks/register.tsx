@@ -2063,8 +2063,9 @@ async function drawPane(
                   />
                 </Box>
               )}
-              <Button key="send" variant="primary" onPress={() => send($)}>
-                {working ? working : v.remote.url ? 'Отправить в гит' : 'Сохранить коммит'}
+              {/* While it works the button turns grey and says what it does; a press then does nothing. */}
+              <Button key="send" variant={working ? 'secondary' : 'primary'} onPress={() => send($)}>
+                {working ? `↻ ${working}` : v.remote.url ? 'Отправить в гит' : 'Сохранить коммит'}
               </Button>
             </Box>
           )}
